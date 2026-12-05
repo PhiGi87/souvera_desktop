@@ -796,6 +796,9 @@ if(HAVE_GSTREAMER)
     )
   endif()
   target_compile_definitions(nextcloudCore PUBLIC HAVE_GSTREAMER=1)
+  # The gst webrtc/codecparsers headers emit #warning directives unless this
+  # is defined — MSVC treats #warning as a fatal error (C1021).
+  target_compile_definitions(nextcloudCore PRIVATE GST_USE_UNSTABLE_API=1)
 endif()
 
 if(KF6DBusAddons_FOUND)
