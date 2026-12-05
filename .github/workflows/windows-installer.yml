@@ -94,6 +94,26 @@ jobs:
           "GSTREAMER_ROOT=$gstRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "== GStreamer $gstVersion root: $gstRoot =="
 
+          # The official MSVC MSI ships RUNTIME ONLY (no headers, no import
+          # libs). Merge the vendored development files (Win32 glib/gst
+          # headers + MSVC COFF import libs generated from the runtime DLLs)
+          # so CMake can compile and link the native media engine.
+          $dev = "${{ github.workspace }}\admin\win\gstreamer-msvc-dev"
+          if (-not (Test-Path "$dev\lib\gstreamer-1.0.lib")) {
+              throw "Vendored gstreamer-msvc-dev bundle missing (admin/win/gstreamer-msvc-dev)."
+          }
+          New-Item -ItemType Directory -Force -Path "$gstRoot\include" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$gstRoot\lib\glib-2.0\include" | Out-Null
+          Copy-Item "$dev\include\gstreamer-1.0" "$gstRoot\include\" -Recurse -Force
+          Copy-Item "$dev\include\glib-2.0" "$gstRoot\include\" -Recurse -Force
+          Copy-Item "$dev\lib\glib-2.0\include\glibconfig.h" "$gstRoot\lib\glib-2.0\include\" -Force
+          Copy-Item "$dev\lib\*.lib" "$gstRoot\lib\" -Force
+          if (-not (Test-Path "$gstRoot\include\gstreamer-1.0\gst\gst.h") -or
+              -not (Test-Path "$gstRoot\lib\gstwebrtc-1.0.lib")) {
+              throw "GStreamer dev merge failed - headers or import libs missing."
+          }
+          Write-Host "== GStreamer dev bundle merged into root =="
+
       - name: Patch blueprint (Souvera branding + MSI)
         shell: pwsh
         run: |
@@ -224,7 +244,14 @@ jobs:
               if (-not (Test-Path "$gstBin\gstreamer-1.0-0.dll")) {
                   throw "GStreamer runtime DLLs missing at $gstBin."
               }
-              Copy-Item "$gstBin\*.dll" $archive -Force
+              # Copy GStreamer runtime DLLs next to the exe — but NEVER
+              # overwrite DLLs craft already shipped (zlib1.dll & friends):
+              # a version mismatch would break unrelated app parts.
+              Get-ChildItem "$gstBin\*.dll" | ForEach-Object {
+                  if (-not (Test-Path (Join-Path $archive $_.Name))) {
+                      Copy-Item $_.FullName $archive -Force
+                  }
+              }
               New-Item -ItemType Directory -Force -Path (Join-Path $archive "gstreamer-plugins") | Out-Null
               Copy-Item "$gstPlugins\*.dll" (Join-Path $archive "gstreamer-plugins") -Force
               Write-Host "== GStreamer runtime + plugins bundled =="

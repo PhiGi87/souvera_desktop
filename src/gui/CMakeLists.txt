@@ -47,7 +47,9 @@ if(NOT HAVE_GSTREAMER AND MSVC AND DEFINED ENV{GSTREAMER_ROOT})
         set(GSTREAMER_MSVC_ROOT "${_GSTREAMER_ROOT}")
         message(STATUS "GStreamer (MSVC) found — native media engine enabled")
     else()
-        message(STATUS "GStreamer (MSVC) incomplete at ${_GSTREAMER_ROOT} — call media disabled")
+        # GSTREAMER_ROOT set by CI means the build REQUIRES the engine — a
+        # silent "call media disabled" shipped a broken call experience once.
+        message(FATAL_ERROR "GStreamer (MSVC) incomplete at ${_GSTREAMER_ROOT} — headers/import libs missing (expected via the vendored gstreamer-msvc-dev bundle)")
     endif()
 endif()
 
