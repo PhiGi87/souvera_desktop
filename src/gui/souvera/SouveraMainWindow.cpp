@@ -122,6 +122,25 @@ void SouveraMainWindow::setupAccountGate()
     }
 }
 
+void SouveraMainWindow::showIncomingCallDialog(const QString &roomToken, const QString &callerName)
+{
+    // One dialog per room: the Talk panel's conversation-poll detection and
+    // the server notification path can both fire for the same call.
+    if (_incomingCallDialogs.contains(roomToken)) return;
+
+    auto *dialog = new IncomingCallDialog(roomToken, callerName, this);
+    _incomingCallDialogs.insert(roomToken, dialog);
+    connect(dialog, &IncomingCallDialog::destroyed, this, [this, roomToken]() {
+        _incomingCallDialogs.remove(roomToken);
+    });
+    connect(dialog, &IncomingCallDialog::accepted, this,
+            [this](const QString &token) {
+        switchToTab(1); // Talk panel
+        _talkPanel->joinCallForRoom(token);
+    });
+    dialog->show();
+}
+
 void SouveraMainWindow::connectAccount(AccountState *accountState)
 {
     if (!accountState) return;
@@ -141,17 +160,11 @@ void SouveraMainWindow::connectAccount(AccountState *accountState)
     _notificationService->setAccountState(accountState);
     connect(_notificationService, &NotificationService::incomingCall, this,
             [this](const QString &roomToken, const QString &callerName) {
-        auto *dialog = new IncomingCallDialog(roomToken, callerName, this);
-        _incomingCallDialogs.insert(roomToken, dialog);
-        connect(dialog, &IncomingCallDialog::destroyed, this, [this, roomToken]() {
-            _incomingCallDialogs.remove(roomToken);
-        });
-        connect(dialog, &IncomingCallDialog::accepted, this,
-                [this](const QString &token) {
-            switchToTab(1); // Talk panel
-            _talkPanel->joinCallForRoom(token);
-        });
-        dialog->show();
+        showIncomingCallDialog(roomToken, callerName);
+    });
+    connect(_talkPanel, &TalkPanel::incomingCallRequested, this,
+            [this](const QString &roomToken, const QString &displayName) {
+        showIncomingCallDialog(roomToken, displayName);
     });
     connect(_notificationService, &NotificationService::incomingCallGone, this,
             [this](const QString &roomToken) {
@@ -169,6 +182,12 @@ void SouveraMainWindow::connectAccount(AccountState *accountState)
     connect(_mailPanel, &MailPanel::unreadCountChanged, this,
             [this](int count) {
         _sidebar->setBadge(_mailTabIndex, count);
+    });
+    // Unread badge on the Link (Talk) tab: fed by the Talk panel's 30s
+    // background conversation poll.
+    connect(_talkPanel, &TalkPanel::unreadMessagesChanged, this,
+            [this](int total) {
+        _sidebar->setBadge(_talkTabIndex, total);
     });
 }
 

@@ -41,12 +41,16 @@ public:
     /**
      * OCS request (Talk, Deck, ...). The payload passed to onJson is the
      * parsed OCS "data" element. Non-2xx and OCS meta errors call onError.
+     * transferTimeoutMs overrides the default 20s transfer timeout — needed
+     * for long-polling endpoints (Talk chat with lookIntoFuture=1) that the
+     * server holds open on purpose.
      */
     static void ocsRequest(AccountState *accountState, const QByteArray &verb,
                            const QString &ocsPath, const QByteArray &body,
                            const JsonCallback &onJson, const ErrorCallback &onError,
                            const HeaderList &extraHeaders = {},
-                           bool addFormatJson = true);
+                           bool addFormatJson = true,
+                           int transferTimeoutMs = 20000);
 
     /**
      * Plain JSON request (Deck REST API returns bare arrays). The callback

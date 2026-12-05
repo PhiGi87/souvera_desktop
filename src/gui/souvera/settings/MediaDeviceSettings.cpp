@@ -58,6 +58,15 @@ QString inputDescription()
     return value;
 }
 
+QString outputDescription()
+{
+    QSettings settings;
+    settings.beginGroup(settingsGroup());
+    const auto value = settings.value(QStringLiteral("audioOutputDescription")).toString();
+    settings.endGroup();
+    return value;
+}
+
 QString cameraDescription()
 {
     QSettings settings;

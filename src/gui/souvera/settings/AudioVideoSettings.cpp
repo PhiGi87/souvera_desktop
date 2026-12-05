@@ -265,6 +265,7 @@ void AudioVideoSettings::storeSelection()
     settings.setValue(QStringLiteral("audioInputId"), _inputCombo->currentData().toString());
     settings.setValue(QStringLiteral("audioInputDescription"), _inputCombo->currentText());
     settings.setValue(QStringLiteral("audioOutputId"), _outputCombo->currentData().toString());
+    settings.setValue(QStringLiteral("audioOutputDescription"), _outputCombo->currentText());
     settings.setValue(QStringLiteral("cameraId"), _cameraCombo->currentData().toString());
     settings.setValue(QStringLiteral("cameraDescription"), _cameraCombo->currentText());
     settings.endGroup();

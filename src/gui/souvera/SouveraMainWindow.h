@@ -61,6 +61,9 @@ private:
     void setupUi();
     void setupAccountGate();
     void connectAccount(class AccountState *accountState);
+    /** One ringing dialog per room — both call paths (server notifications
+     *  and the Talk panel's fast conversation-poll detection) funnel here. */
+    void showIncomingCallDialog(const QString &roomToken, const QString &callerName);
     void loadStyleSheet();
 
     LeftSidebar *_sidebar = nullptr;
@@ -71,6 +74,7 @@ private:
     MailPanel *_mailPanel = nullptr;
     int _mailTabIndex = 0; //!< sidebar/content position of the Mail panel
     TalkPanel *_talkPanel = nullptr;
+    int _talkTabIndex = 1; //!< sidebar/content position of the Talk (Link) panel
     DeckPanel *_deckPanel = nullptr;
     CalendarPanel *_calendarPanel = nullptr;
     NotesPanel *_notesPanel = nullptr;

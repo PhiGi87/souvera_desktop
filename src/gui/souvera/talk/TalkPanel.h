@@ -8,6 +8,7 @@
 
 #include <QWidget>
 #include <QEvent>
+#include <QHash>
 #include <QJsonArray>
 #include <QLabel>
 #include <QMetaObject>
@@ -36,8 +37,17 @@ public:
 
     void setAccountState(AccountState *state);
     void joinCallForRoom(const QString &roomToken);
-    /** Stops polling and drops chat state — used during app shutdown. */
+    /** Stops polling (chat, conversations) and drops chat state — used
+     *  during app shutdown. */
     void stopBackgroundWork();
+
+signals:
+    /** Sum of unreadMessages over all conversations, updated on every
+     *  background conversation poll; 0 when state is cleared. */
+    void unreadMessagesChanged(int total);
+    /** A one-to-one room started a call (fast detection via the conversation
+     *  poll). The receiver must guard against duplicate dialogs. */
+    void incomingCallRequested(const QString &token, const QString &displayName);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -48,6 +58,10 @@ private:
     void sendMessage();
     void startCall();
     void pollMessages();
+    void pollConversations();
+    void armLongPoll();
+    void onLongPollCompleted(const QString &token);
+    void onLongPollFailed(const QString &token);
     void onConversationsReceived(const QJsonArray &conversations);
     void onMessagesReceived(const QJsonArray &messages, const QString &token);
     void rebuildChatArea(const QJsonArray &messages);
@@ -63,6 +77,8 @@ private:
     QPushButton *_sendBtn = nullptr;
     QPushButton *_callBtn = nullptr;
     QTimer *_pollTimer = nullptr;
+    QTimer *_longPollBackoffTimer = nullptr; //!< re-arms the chain after a failure
+    QTimer *_convPollTimer = nullptr;        //!< 30s background conversation poll
 
     TalkConversationModel *_conversationModel = nullptr;
     EmojiPicker *_emojiPicker = nullptr;
@@ -77,6 +93,18 @@ private:
     qint64 _lastKnownId = 0;
     QString _pendingSentText; // draft restored when the async send fails
     QString _currentUserId;
+
+    // Long-poll chain state — one request in flight at a time.
+    bool _longPollInFlight = false;
+    int _longPollBackoffMs = 0;   //!< 0 = healthy; grows 2s→5s→10s on failures
+    QString _longPollToken;       //!< room the in-flight/armed chain is for
+    QJsonArray _renderedMessages; //!< chat content currently rendered (ascending ids)
+
+    // Background conversation poll state.
+    QHash<QString, int> _lastUnreadByToken;    //!< unreadMessages of the previous poll
+    QHash<QString, qint64> _lastCallStartByToken; //!< callStartTime seen per room
+    bool _convBaselineDone = false;            //!< first poll is a silent baseline
+    QString _callWindowToken;                  //!< room with an active call window
 };
 
 } // namespace OCC

@@ -39,6 +39,57 @@ struct WbCtx
     // it must stay alive until the promise fires.
     GstWebRTCSessionDescription *remoteDesc = nullptr;
 };
+
+// Match quality between the configured device description and a GStreamer
+// device display name; higher values beat lower ones when several devices
+// match.
+enum class DeviceMatchQuality { None = 0, Simplified = 1, Contains = 2, Exact = 3 };
+
+// Simplified comparison form of a device name: every non-alphanumeric
+// character becomes a separator, whitespace runs collapse, lowercase.
+QString simplifiedDeviceName(const QString &name)
+{
+    QString stripped;
+    stripped.reserve(name.size());
+    for (const QChar ch : name) {
+        stripped.append(ch.isLetterOrNumber() ? ch : QLatin1Char(' '));
+    }
+    return stripped.simplified().toLower();
+}
+
+// Best-match quality between the device description the user picked in
+// Audio & Video settings and a GStreamer device display name: exact
+// equality wins over containment, which wins over simplified containment
+// (both case-insensitive).
+DeviceMatchQuality matchDeviceName(const QString &wanted, const QString &display)
+{
+    const QString wantedLower = wanted.trimmed().toLower();
+    const QString displayLower = display.trimmed().toLower();
+    if (wantedLower.isEmpty() || displayLower.isEmpty()) {
+        return DeviceMatchQuality::None;
+    }
+    if (wantedLower == displayLower) {
+        return DeviceMatchQuality::Exact;
+    }
+    if (displayLower.contains(wantedLower) || wantedLower.contains(displayLower)) {
+        return DeviceMatchQuality::Contains;
+    }
+    const QString wantedSimplified = simplifiedDeviceName(wanted);
+    const QString displaySimplified = simplifiedDeviceName(display);
+    if (!wantedSimplified.isEmpty() && !displaySimplified.isEmpty()
+        && (displaySimplified.contains(wantedSimplified)
+            || wantedSimplified.contains(displaySimplified))) {
+        return DeviceMatchQuality::Simplified;
+    }
+    return DeviceMatchQuality::None;
+}
+
+// Human-readable direction for the device-selection log lines.
+QString deviceRoleForLog(bool audio, bool sink)
+{
+    if (audio) return sink ? QStringLiteral("output") : QStringLiteral("input");
+    return QStringLiteral("camera");
+}
 } // namespace
 
 TalkMediaEngine::TalkMediaEngine(TalkSignalingClient *signaling, QObject *parent)
@@ -255,9 +306,8 @@ void TalkMediaEngine::destroyPipeline()
 // webrtcbin callbacks
 // ---------------------------------------------------------------------------
 
-void TalkMediaEngine::onWebrtcPadAddedCb(GstElement *wb, GstPad *newPad, gpointer user_data)
+void TalkMediaEngine::onWebrtcPadAddedCb(GstElement *wb, GstPad *newPad, gpointer)
 {
-    auto *self = static_cast<TalkMediaEngine *>(user_data);
     auto *parent = gst_element_get_parent(wb); // transfer full
     if (!parent) return;
     auto *bin = GST_BIN(parent);
@@ -275,7 +325,10 @@ void TalkMediaEngine::onWebrtcPadAddedCb(GstElement *wb, GstPad *newPad, gpointe
         auto *dec = gst_element_factory_make("opusdec", nullptr);
         auto *conv = gst_element_factory_make("audioconvert", nullptr);
         auto *resample = gst_element_factory_make("audioresample", nullptr);
-        auto *sink = gst_element_factory_make("autoaudiosink", nullptr);
+        // A fresh sink element per audio pad: every subscriber session has
+        // its own pad and needs its own sink on the selected output device.
+        QString routedDevice;
+        auto *sink = createElementForDevice(true, true, &routedDevice);
         if (depay && dec && conv && resample && sink) {
             gst_bin_add_many(bin, depay, dec, conv, resample, sink, nullptr);
             gst_element_link_many(depay, dec, conv, resample, sink, nullptr);
@@ -287,6 +340,12 @@ void TalkMediaEngine::onWebrtcPadAddedCb(GstElement *wb, GstPad *newPad, gpointe
             gst_element_sync_state_with_parent(conv);
             gst_element_sync_state_with_parent(resample);
             gst_element_sync_state_with_parent(sink);
+            if (!routedDevice.isEmpty()) {
+                qCInfo(lcTalkMediaEngine) << "Remote audio routed to device:"
+                                          << routedDevice << "(matched)";
+            } else {
+                qCInfo(lcTalkMediaEngine) << "Remote audio routed to system default (fallback)";
+            }
             qCInfo(lcTalkMediaEngine) << "Remote audio pad linked via opus decode chain";
         } else {
             qCWarning(lcTalkMediaEngine) << "Audio decode chain unavailable, dropping remote audio";
@@ -328,34 +387,79 @@ void TalkMediaEngine::onWebrtcPadAddedCb(GstElement *wb, GstPad *newPad, gpointe
 // monitor yields no devices.
 GstElement *TalkMediaEngine::createSourceElement(bool audio)
 {
-    const QString wanted = audio ? MediaDeviceSettings::inputDescription()
-                                 : MediaDeviceSettings::cameraDescription();
+    return createElementForDevice(audio, false);
+}
+
+// Shared device selection for capture and playback: creates the element of
+// the GStreamer device matching the description the user picked in Audio &
+// Video settings and reports its display name through routedDevice. Falls
+// back to the auto element for the direction when nothing is configured, no
+// device matches or the monitor finds no devices.
+GstElement *TalkMediaEngine::createElementForDevice(bool audio, bool sink, QString *routedDevice)
+{
+    if (routedDevice) routedDevice->clear();
+
+    const QString wanted = audio
+        ? (sink ? MediaDeviceSettings::outputDescription()
+                : MediaDeviceSettings::inputDescription())
+        : MediaDeviceSettings::cameraDescription();
+
+    const auto makeAutoElement = [audio, sink]() {
+        return gst_element_factory_make(
+            audio ? (sink ? "autoaudiosink" : "autoaudiosrc") : "autovideosrc", nullptr);
+    };
+
     if (wanted.isEmpty()) {
-        return gst_element_factory_make(audio ? "autoaudiosrc" : "autovideosrc", nullptr);
+        qCInfo(lcTalkMediaEngine) << "No" << deviceRoleForLog(audio, sink)
+                                  << "device selected in settings, using system default";
+        return makeAutoElement();
     }
 
     auto *monitor = gst_device_monitor_new();
     gst_device_monitor_add_filter(monitor,
-        audio ? "Audio/Source" : "Video/Source", nullptr);
+        audio ? (sink ? "Audio/Sink" : "Audio/Source") : "Video/Source", nullptr);
     gst_device_monitor_start(monitor);
-    GstElement *element = nullptr;
-    const GList *devices = gst_device_monitor_get_devices(monitor);
-    for (const GList *l = devices; l; l = l->next) {
+
+    // Keep the best match across all devices; the device list holds a ref
+    // on each device, so ref the best one before the list is freed.
+    GstDevice *bestDevice = nullptr;
+    QString bestDisplay;
+    auto bestQuality = DeviceMatchQuality::None;
+    GList *devices = gst_device_monitor_get_devices(monitor);
+    for (GList *l = devices; l; l = l->next) {
         auto *device = GST_DEVICE(l->data);
         const QString display = QString::fromUtf8(gst_device_get_display_name(device));
-        if (display == wanted) {
-            element = gst_device_create_element(device, nullptr);
-            break;
+        const auto quality = matchDeviceName(wanted, display);
+        if (quality > bestQuality) {
+            bestQuality = quality;
+            bestDisplay = display;
+            if (bestDevice) gst_object_unref(bestDevice);
+            bestDevice = GST_DEVICE(gst_object_ref(device));
         }
+        if (bestQuality == DeviceMatchQuality::Exact) break;
     }
+    g_list_free_full(devices, reinterpret_cast<GDestroyNotify>(gst_object_unref));
     gst_device_monitor_stop(monitor);
     gst_object_unref(monitor);
+
+    if (!bestDevice) {
+        qCInfo(lcTalkMediaEngine) << "No match for configured" << deviceRoleForLog(audio, sink)
+                                  << "device" << wanted << ", falling back to auto";
+        return makeAutoElement();
+    }
+
+    auto *element = gst_device_create_element(bestDevice, nullptr);
+    gst_object_unref(bestDevice);
     if (element) {
-        qCInfo(lcTalkMediaEngine) << "Using configured device" << wanted;
+        qCInfo(lcTalkMediaEngine) << "Matched configured" << deviceRoleForLog(audio, sink)
+                                  << "device" << wanted << "to GStreamer device" << bestDisplay;
+        if (routedDevice) *routedDevice = bestDisplay;
         return element;
     }
-    qCWarning(lcTalkMediaEngine) << "Configured device not found, falling back to auto source";
-    return gst_element_factory_make(audio ? "autoaudiosrc" : "autovideosrc", nullptr);
+    qCWarning(lcTalkMediaEngine) << "Element creation failed for matched"
+                                 << deviceRoleForLog(audio, sink) << "device" << bestDisplay
+                                 << ", falling back to auto";
+    return makeAutoElement();
 }
 
 void TalkMediaEngine::onNegotiationNeededCb(GstElement *, gpointer user_data)

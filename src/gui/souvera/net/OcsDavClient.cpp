@@ -52,7 +52,8 @@ QString statusMessage(int status, const QString &fallback)
 
 void runRequest(AccountState *accountState, const QByteArray &verb, const QUrl &url,
                 const QList<QPair<QByteArray, QByteArray>> &headers, const QByteArray &body,
-                const std::function<void(QNetworkReply *, int)> &onFinished)
+                const std::function<void(QNetworkReply *, int)> &onFinished,
+                int transferTimeoutMs = 20000)
 {
     const QPointer<AccountState> guard(accountState);
     const auto acc = accountState ? accountState->account() : nullptr;
@@ -67,7 +68,7 @@ void runRequest(AccountState *accountState, const QByteArray &verb, const QUrl &
 
     QNetworkRequest req(url);
     req.setRawHeader("Authorization", "Basic " + auth);
-    req.setTransferTimeout(20000);
+    req.setTransferTimeout(transferTimeoutMs);
     for (const auto &h : headers) {
         req.setRawHeader(h.first, h.second);
     }
@@ -132,7 +133,8 @@ void runRequest(AccountState *accountState, const QByteArray &verb, const QUrl &
 void OcsDavClient::ocsRequest(AccountState *accountState, const QByteArray &verb,
                               const QString &ocsPath, const QByteArray &body,
                               const JsonCallback &onJson, const ErrorCallback &onError,
-                              const HeaderList &extraHeaders, bool addFormatJson)
+                              const HeaderList &extraHeaders, bool addFormatJson,
+                              int transferTimeoutMs)
 {
     HeaderList headers = {{QByteArray("OCS-APIRequest"), QByteArray("true")},
                           {QByteArray("Accept"), QByteArray("application/json")}};
@@ -200,7 +202,7 @@ void OcsDavClient::ocsRequest(AccountState *accountState, const QByteArray &verb
             return;
         }
         onJson(payload, status);
-    });
+    }, transferTimeoutMs);
 }
 
 void OcsDavClient::davRequestDepth(AccountState *accountState, const QByteArray &verb,

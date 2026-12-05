@@ -34,6 +34,16 @@ public:
     void fetchConversations();
     void fetchSelfUser();
     void fetchMessages(const QString &token, qint64 lastKnownId = 0);
+    /**
+     * @brief Long-polls the chat endpoint for messages newer than lastKnownId.
+     *
+     * Uses lookIntoFuture=1 so the server holds the request open (up to ~30s)
+     * and answers the moment a message arrives. On success the existing
+     * messagesReceived signal is emitted. HTTP 304 ("no new messages" after
+     * the hold window) and transfer timeouts are silent no-ops reported via
+     * longPollCompleted; other failures are reported via longPollFailed.
+     */
+    void longPollMessages(const QString &token, qint64 lastKnownId);
     void sendMessage(const QString &token, const QString &text);
 
     // Native call layer (the mobile-app flow: join/leave over the REST API).
@@ -59,6 +69,12 @@ public:
 signals:
     void conversationsReceived(const QJsonArray &conversations);
     void messagesReceived(const QJsonArray &messages, const QString &token);
+    /** A long-poll request finished without a hard error (messages, 304 or
+     *  timeout) — the caller's chain may re-arm immediately. */
+    void longPollCompleted(const QString &token);
+    /** A long-poll request failed hard (auth, server error) — the caller's
+     *  chain should back off before re-arming. */
+    void longPollFailed(const QString &token);
     void messageSent(const QString &token);
     void selfUserReceived(const QString &userId);
     void apiError(const QString &message);

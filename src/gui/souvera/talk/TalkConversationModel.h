@@ -21,6 +21,7 @@ public:
         LastMessageRole = Qt::UserRole + 1,
         LastTimestampRole,
         UnreadCountRole,
+        IsUnreadRole,
         TokenRole,
         IsFavoriteRole,
         HasUnreadMentionRole,

@@ -52,6 +52,8 @@ QVariant TalkConversationModel::data(const QModelIndex &index, int role) const
     }
     case UnreadCountRole:
         return conv.value(QStringLiteral("unreadMessages")).toInt(0);
+    case IsUnreadRole:
+        return conv.value(QStringLiteral("unreadMessages")).toInt(0) > 0;
     case TokenRole:
         return conv.value(QStringLiteral("token")).toString();
     case IsFavoriteRole:
@@ -79,6 +81,7 @@ QHash<int, QByteArray> TalkConversationModel::roleNames() const
         { LastMessageRole, "lastMessage" },
         { LastTimestampRole, "lastTimestamp" },
         { UnreadCountRole, "unreadCount" },
+        { IsUnreadRole, "isUnread" },
         { TokenRole, "token" },
         { IsFavoriteRole, "isFavorite" },
         { HasUnreadMentionRole, "hasUnreadMention" },

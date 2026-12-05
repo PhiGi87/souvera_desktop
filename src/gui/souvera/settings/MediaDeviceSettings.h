@@ -31,6 +31,9 @@ QAudioDevice outputDevice();
 /** Display name of the selected microphone ("Systemstandard" when unset). */
 QString inputDescription();
 
+/** Display name of the selected speaker ("Systemstandard" when unset). */
+QString outputDescription();
+
 /** Display name of the selected camera ("Systemstandard" when unset). */
 QString cameraDescription();
 

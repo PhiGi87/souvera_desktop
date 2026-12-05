@@ -150,6 +150,49 @@ void TalkOcsApi::messagesRequest(const QString &apiBase, const QString &token, q
         });
 }
 
+void TalkOcsApi::longPollMessages(const QString &token, qint64 lastKnownId)
+{
+    const auto base = baseUrlOf(_accountState);
+    if (base.isEmpty() || token.isEmpty()) {
+        emit longPollFailed(token);
+        return;
+    }
+
+    // Long-polling — how the Talk web app gets instant chat: the server
+    // holds the GET open for up to ~30s and returns as soon as a message
+    // arrives; with no traffic it answers 304 when the window expires.
+    // Our transfer timeout (45s) must be comfortably above the server hold
+    // window, hence the non-default timeout on ocsRequest.
+    QUrl url(base + QStringLiteral("/ocs/v2.php/apps/spreed/api/v1/chat/%1").arg(token));
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("lookIntoFuture"), QStringLiteral("1"));
+    query.addQueryItem(QStringLiteral("lastKnownMessageId"), QString::number(qMax<qint64>(lastKnownId, 0)));
+    query.addQueryItem(QStringLiteral("limit"), QStringLiteral("100"));
+    url.setQuery(query);
+
+    OcsDavClient::ocsRequest(_accountState, "GET", url.toString(), {},
+        [this, token](const QJsonValue &payload, int) {
+            const auto data = payload.toArray();
+            emit messagesReceived(data, token);
+            emit longPollCompleted(token);
+        },
+        [this, token](int status, const QString &message) {
+            // 304 is Talk's "nothing new" after the server hold window; a
+            // transfer timeout (status 0) is the client-side equivalent
+            // while the server was holding the connection. Both are silent
+            // no-ops — the chain re-arms. Everything else (auth failures,
+            // server errors, no account) is a hard failure the panel backs
+            // off from.
+            if (status == 304 || status == 0) {
+                emit longPollCompleted(token);
+                return;
+            }
+            qCWarning(lcTalkOcsApi) << "longPollMessages failed:" << status << message;
+            emit longPollFailed(token);
+        },
+        {}, true, 45000);
+}
+
 void TalkOcsApi::sendMessage(const QString &token, const QString &text)
 {
     const auto base = baseUrlOf(_accountState);

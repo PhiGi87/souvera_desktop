@@ -66,6 +66,26 @@ private:
     static void onNegotiationNeededCb(GstElement *webrtcbin, gpointer user_data);
     static void onWebrtcPadAddedCb(GstElement *webrtcbin, GstPad *newPad, gpointer user_data);
     static GstElement *createSourceElement(bool audio);
+
+    /**
+     * @brief Creates the source or sink element for the device the user
+     *        picked in Audio & Video settings, matched against GStreamer
+     *        device display names.
+     *
+     * Falls back to the auto element for the given direction when nothing
+     * is configured, no device matches or the monitor finds no devices.
+     * @param audio Selects audio devices; @c false selects the camera.
+     * @param sink For @p audio: @c true creates a playback sink, @c false a
+     *             capture source. Ignored when @p audio is @c false.
+     * @param routedDevice Optional; on a match it receives the matched
+     *                     GStreamer device display name and is cleared on
+     *                     fallback. Pass @c nullptr to skip the report.
+     * @return A new element (floating ref, as from
+     *         gst_element_factory_make), or @c nullptr when even the auto
+     *         element could not be created.
+     */
+    static GstElement *createElementForDevice(bool audio, bool sink,
+        QString *routedDevice = nullptr);
     static void onIceCandidateCb(GstElement *webrtcbin, guint mlineIndex,
                                  gchararray candidate, gpointer user_data);
     static void onIceGatheringStateNotifyCb(GstElement *webrtcbin, gpointer user_data);

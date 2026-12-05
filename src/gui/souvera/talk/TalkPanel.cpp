@@ -13,6 +13,8 @@
 #include "TalkOcsApi.h"
 #include "TalkMessageWidget.h"
 #include "net/SouveraAccountGate.h"
+#include "notifications/NotificationService.h"
+#include "systray.h"
 
 #include "account.h"
 #include "accountstate.h"
@@ -28,7 +30,10 @@
 #include <QLoggingCategory>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QSystemTrayIcon>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 Q_LOGGING_CATEGORY(lcTalkPanel, "souvera.talk.panel")
 
@@ -37,6 +42,16 @@ namespace OCC {
 namespace Metrics = Sou::Metrics;
 
 namespace {
+
+constexpr int PlainPageLimit = 50;   //!< matches the plain refetch limit in TalkOcsApi
+constexpr int MaxRenderedMessages = 150;
+constexpr int ConvPollIntervalMs = 30 * 1000;
+
+/** Chat message id as qint64 (JSON numbers arrive as double). */
+qint64 messageIdOf(const QJsonObject &msg)
+{
+    return static_cast<qint64>(msg.value(QStringLiteral("id")).toDouble());
+}
 
 // Conversation list delegate (WhatsApp-style rows) ----------------------------
 
@@ -71,6 +86,7 @@ public:
         const auto lastMessage = index.data(TalkConversationModel::LastMessageRole).toString();
         const auto ts = index.data(TalkConversationModel::LastTimestampRole).toLongLong();
         const auto unread = index.data(TalkConversationModel::UnreadCountRole).toInt(0);
+        const auto isUnread = index.data(TalkConversationModel::IsUnreadRole).toBool();
         const auto isGroup = index.data(TalkConversationModel::IsGroupRole).toBool();
         const auto initial = index.data(TalkConversationModel::AvatarInitialRole).toString();
 
@@ -91,7 +107,7 @@ public:
         // Name
         const auto textX = avatarCx + 30;
         QFont nameFont = option.font;
-        nameFont.setBold(unread > 0);
+        nameFont.setBold(isUnread);
         const auto nameFm = QFontMetrics(nameFont);
         auto timeStr = QString();
         if (ts > 0) {
@@ -179,8 +195,31 @@ TalkPanel::TalkPanel(QWidget *parent)
     _pollTimer->setInterval(5000);
     connect(_pollTimer, &QTimer::timeout, this, &TalkPanel::pollMessages);
 
+    // Background conversation poll: feeds the unread badge, OS notifications
+    // and fast incoming-call detection — independent of panel visibility.
+    _convPollTimer = new QTimer(this);
+    _convPollTimer->setInterval(ConvPollIntervalMs);
+    connect(_convPollTimer, &QTimer::timeout, this, &TalkPanel::pollConversations);
+
+    // Self-re-arming long-poll chain: after a hard failure the chain waits
+    // (exponential backoff) before re-arming; on success it re-arms at once.
+    _longPollBackoffTimer = new QTimer(this);
+    _longPollBackoffTimer->setSingleShot(true);
+    connect(_longPollBackoffTimer, &QTimer::timeout, this, &TalkPanel::armLongPoll);
+
     connect(_ocsApi, &TalkOcsApi::conversationsReceived,
             this, &TalkPanel::onConversationsReceived);
+    connect(_ocsApi, &TalkOcsApi::longPollCompleted,
+            this, &TalkPanel::onLongPollCompleted);
+    connect(_ocsApi, &TalkOcsApi::longPollFailed,
+            this, &TalkPanel::onLongPollFailed);
+    connect(_ocsApi, &TalkOcsApi::callLeft, this, [this](const QString &token) {
+        // The call window may still be on screen showing "Ended" — the call
+        // itself is over, so incoming calls for this room may ring again.
+        if (token == _callWindowToken) {
+            _callWindowToken.clear();
+        }
+    });
     connect(SouveraTheme::instance(), &SouveraTheme::themeChanged,
             _conversationList, [this]() { _conversationList->viewport()->update(); });
     connect(_ocsApi, &TalkOcsApi::selfUserReceived, this, [this](const QString &userId) {
@@ -224,11 +263,21 @@ void TalkPanel::setAccountState(AccountState *state)
     _accountState = state;
     _ocsApi->setAccountState(state);
     if (_pollTimer) _pollTimer->stop();
+    if (_convPollTimer) _convPollTimer->stop();
+    if (_longPollBackoffTimer) _longPollBackoffTimer->stop();
+    _longPollInFlight = false;
+    _longPollBackoffMs = 0;
+    _longPollToken.clear();
     // Drop every trace of the previous account: pending room, pagination
     // cursor and the rendered chat history would otherwise leak into the
     // next account's view (and poll a foreign token against the new API).
     _currentToken.clear();
     _lastKnownId = 0;
+    _renderedMessages = QJsonArray();
+    _lastUnreadByToken.clear();
+    _lastCallStartByToken.clear();
+    _convBaselineDone = false;
+    emit unreadMessagesChanged(0);
     if (_callJoinedConn) QObject::disconnect(_callJoinedConn);
     if (_roomJoinedConn) QObject::disconnect(_roomJoinedConn);
     _conversationModel->clear();
@@ -241,7 +290,11 @@ void TalkPanel::setAccountState(AccountState *state)
         Sou::whenCredentialsReady(state, this, [this, state]() {
             if (state != _accountState) return;
             _ocsApi->fetchSelfUser();
+            // First fetch also builds the silent notification baseline; the
+            // 30s poll then keeps badge, notifications and call detection
+            // current while the panel may be hidden.
             _ocsApi->fetchConversations();
+            _convPollTimer->start();
         });
     } else {
         _currentUserId.clear();
@@ -442,7 +495,16 @@ void TalkPanel::onConversationSelected()
 
     _currentToken = token;
     _lastKnownId = 0;
+    _renderedMessages = QJsonArray();
     _chatHeaderLabel->setText(displayName);
+
+    // Room switch restarts the long-poll chain: drop any backoff, and let an
+    // in-flight long-poll for the previous room finish on its own — its
+    // response is filtered out by the token guards and then re-arms for this
+    // room. If nothing is in flight, the chain arms once the initial page
+    // arrives and the cursor (_lastKnownId) becomes valid.
+    if (_longPollBackoffTimer) _longPollBackoffTimer->stop();
+    _longPollBackoffMs = 0;
 
     setApiStatus(QStringLiteral("Lade Nachrichten\u2026"));
     _ocsApi->fetchMessages(_currentToken);
@@ -514,6 +576,7 @@ void TalkPanel::startCall()
     // the join chain runs in the background.
     _callWindow = new CallWindow(_ocsApi, _signaling, token, name, url,
                                  _currentUserId, this);
+    _callWindowToken = token;
     _callWindow->show();
     // Pass the room session id to the call window when the REST join responds.
     connect(_ocsApi, &TalkOcsApi::callJoined, this,
@@ -528,9 +591,20 @@ void TalkPanel::startCall()
 void TalkPanel::stopBackgroundWork()
 {
     if (_pollTimer) _pollTimer->stop();
+    if (_convPollTimer) _convPollTimer->stop();
+    if (_longPollBackoffTimer) _longPollBackoffTimer->stop();
+    _longPollInFlight = false;
+    _longPollBackoffMs = 0;
+    _longPollToken.clear();
     _currentToken.clear();
     _lastKnownId = 0;
+    _renderedMessages = QJsonArray();
     _pendingSentText.clear();
+    _lastUnreadByToken.clear();
+    _lastCallStartByToken.clear();
+    _convBaselineDone = false;
+    _callWindowToken.clear();
+    emit unreadMessagesChanged(0);
     _conversationModel->clear();
 }
 
@@ -556,11 +630,64 @@ void TalkPanel::sendMessage()
 void TalkPanel::pollMessages()
 {
     if (_currentToken.isEmpty()) return;
-    // Plain refetch (lookIntoFuture=0): the long-poll variant holds the
-    // connection for up to 30s server-side and regularly runs into our
-    // transfer timeout ("Operation timed out"). Refetching the last page is
-    // cheap, always returns and keeps the UI current.
+    // Fallback/secondary refresh: while a long-poll holds this room, new
+    // messages arrive the moment they are sent and the plain refetch would
+    // only duplicate work. When the chain is idle (backoff, no cursor yet),
+    // this keeps the view current every 5s.
+    if (_longPollInFlight && _longPollToken == _currentToken) return;
     _ocsApi->fetchMessages(_currentToken);
+}
+
+void TalkPanel::pollConversations()
+{
+    if (!_accountState) {
+        if (_convPollTimer) _convPollTimer->stop();
+        return;
+    }
+    _ocsApi->fetchConversations();
+}
+
+void TalkPanel::armLongPoll()
+{
+    if (!_accountState || _currentToken.isEmpty()) return;
+    if (_longPollInFlight) return; // only one request in flight — no stacking
+    if (_lastKnownId <= 0) return; // wait for the initial page to set the cursor
+    _longPollInFlight = true;
+    _longPollToken = _currentToken;
+    _ocsApi->longPollMessages(_currentToken, _lastKnownId);
+}
+
+void TalkPanel::onLongPollCompleted(const QString &token)
+{
+    if (token != _longPollToken) {
+        // Orphaned response from a previous room: it kept the single slot
+        // busy, so free it and (re)arm the chain for the room that is open
+        // now. If none is armed yet the guard no-ops.
+        if (_longPollInFlight) {
+            _longPollInFlight = false;
+            _longPollToken.clear();
+            armLongPoll();
+        }
+        return;
+    }
+    _longPollInFlight = false;
+    _longPollToken.clear();
+    _longPollBackoffMs = 0; // healthy again
+    armLongPoll();
+}
+
+void TalkPanel::onLongPollFailed(const QString &token)
+{
+    if (token != _longPollToken) return; // stale response from a previous room
+    _longPollInFlight = false;
+    _longPollToken.clear();
+    // Exponential backoff 2s → 5s → 10s (capped), reset on success only.
+    if (_longPollBackoffMs <= 0) {
+        _longPollBackoffMs = 2000;
+    } else if (_longPollBackoffMs < 10000) {
+        _longPollBackoffMs = (_longPollBackoffMs == 2000) ? 5000 : 10000;
+    }
+    _longPollBackoffTimer->start(_longPollBackoffMs);
 }
 
 void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
@@ -572,6 +699,71 @@ void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
         setApiStatus(QString());
     }
     qCInfo(lcTalkPanel) << "Conversations updated:" << conversations.size();
+
+    const auto baseline = !_convBaselineDone;
+    qint64 totalUnread = 0;
+
+    for (const auto &convVal : conversations) {
+        const auto conv = convVal.toObject();
+        const auto token = conv.value(QStringLiteral("token")).toString();
+        if (token.isEmpty()) continue;
+
+        const auto unread = conv.value(QStringLiteral("unreadMessages")).toInt(0);
+        totalUnread += unread;
+
+        // --- OS notification on unread growth -------------------------------
+        if (unread > _lastUnreadByToken.value(token, 0)) {
+            // Suppress while the user is actively reading this room.
+            const auto *win = window();
+            const bool userReading = (token == _currentToken) && isVisible()
+                && win && win->isActiveWindow();
+            if (!baseline && !userReading && NotificationService::notificationsEnabled()) {
+                const auto displayName = [&] {
+                    auto name = conv.value(QStringLiteral("displayName")).toString();
+                    if (name.isEmpty()) name = token;
+                    return name;
+                }();
+                const auto lastMsg = conv.value(QStringLiteral("lastMessage")).toObject();
+                auto actor = lastMsg.value(QStringLiteral("actorDisplayName")).toString();
+                if (actor.isEmpty()) actor = lastMsg.value(QStringLiteral("actorId")).toString();
+                const auto text = lastMsg.value(QStringLiteral("message")).toString();
+                const auto preview = text.size() > 60
+                    ? text.left(60) + QStringLiteral("\u2026")
+                    : text;
+                const auto body = QStringLiteral("%1: %2: %3").arg(displayName, actor, preview);
+                if (auto *tray = Systray::instance()) {
+                    tray->showMessage(QStringLiteral("Neue Nachricht"), body,
+                                      QSystemTrayIcon::Information);
+                }
+            }
+        }
+        _lastUnreadByToken.insert(token, unread);
+
+        // --- Fast incoming-call detection (one-to-one rooms only) -----------
+        // Group rooms are covered by the server-controlled NC notification
+        // path (NotificationService), so they never ring here.
+        const auto type = conv.value(QStringLiteral("type")).toInt(1);
+        const auto hasCall = conv.value(QStringLiteral("hasCall")).toBool(false);
+        const auto callStart = static_cast<qint64>(conv.value(QStringLiteral("callStartTime")).toDouble());
+        if (type == 1 && hasCall && callStart > 0
+            && _lastCallStartByToken.value(token) != callStart) {
+            _lastCallStartByToken.insert(token, callStart);
+            // One call UI per room: skip while this room's call window is
+            // still active. Duplicate IncomingCallDialogs are guarded by the
+            // main window (both paths feed the same dialog map).
+            if (!baseline && token != _callWindowToken) {
+                auto name = conv.value(QStringLiteral("displayName")).toString();
+                if (name.isEmpty()) name = token;
+                qCInfo(lcTalkPanel) << "Incoming call detected in room:" << token;
+                emit incomingCallRequested(token, name);
+            }
+        }
+    }
+
+    if (baseline) {
+        _convBaselineDone = true;
+    }
+    emit unreadMessagesChanged(static_cast<int>(totalUnread));
 }
 
 void TalkPanel::onMessagesReceived(const QJsonArray &messages, const QString &token)
@@ -587,17 +779,51 @@ void TalkPanel::onMessagesReceived(const QJsonArray &messages, const QString &to
 
     // Rebuild only when something actually arrived — the 5s poll returns the
     // same page constantly, and rebuilding would yank the view to the bottom
-    // and destroy text selection / scroll position.
+    // and destroy text selection / scroll position. Message ids are unique
+    // per room, so a batch max above our cursor means the batch contains at
+    // least one message that is not rendered yet.
     qint64 maxIdInBatch = 0;
     for (const auto &msgVal : messages) {
-        const auto id = static_cast<qint64>(msgVal.toObject().value(QStringLiteral("id")).toDouble());
+        const auto id = messageIdOf(msgVal.toObject());
         if (id > maxIdInBatch) maxIdInBatch = id;
     }
     if (maxIdInBatch > _lastKnownId) {
+        // A long-poll batch carries ONLY the messages after our cursor, a
+        // plain page refetch carries the full recent history. Merge deltas
+        // into the rendered set so older bubbles stay on screen; a full page
+        // replaces the set so server-side deletions disappear again.
+        if (messages.size() >= PlainPageLimit) {
+            _renderedMessages = messages;
+        } else {
+            QHash<qint64, QJsonObject> byId;
+            byId.reserve(_renderedMessages.size() + messages.size());
+            for (const auto &v : _renderedMessages) {
+                const auto obj = v.toObject();
+                byId.insert(messageIdOf(obj), obj);
+            }
+            for (const auto &v : messages) {
+                const auto obj = v.toObject();
+                byId.insert(messageIdOf(obj), obj);
+            }
+            auto list = byId.values();
+            std::sort(list.begin(), list.end(), [](const QJsonObject &a, const QJsonObject &b) {
+                return messageIdOf(a) < messageIdOf(b);
+            });
+            // The chat is a bounded window: as new messages arrive, the
+            // oldest ones drop off the top.
+            while (list.size() > MaxRenderedMessages) {
+                list.removeFirst();
+            }
+            _renderedMessages = QJsonArray();
+            for (const auto &obj : list) {
+                _renderedMessages.append(obj);
+            }
+        }
+
         auto *scrollBar = _chatScroll->verticalScrollBar();
         const auto wasAtBottom = scrollBar->value() >= scrollBar->maximum() - 50;
 
-        rebuildChatArea(messages);
+        rebuildChatArea(_renderedMessages);
         _lastKnownId = maxIdInBatch;
 
         // Autoscroll only when the user was already at the bottom. The deferred
@@ -612,6 +838,10 @@ void TalkPanel::onMessagesReceived(const QJsonArray &messages, const QString &to
     }
 
     setApiStatus(QString());
+
+    // The cursor may just have become valid (first page of a fresh room):
+    // (re)arm the long-poll chain — every guard lives inside armLongPoll().
+    armLongPoll();
 }
 
 void TalkPanel::rebuildChatArea(const QJsonArray &messages)
