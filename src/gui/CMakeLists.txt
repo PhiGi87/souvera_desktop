@@ -8,7 +8,9 @@ find_package(Qt${QT_MAJOR_VERSION} REQUIRED COMPONENTS Widgets Svg Qml Quick Qui
 # to the browser for audio/video if not available).
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
-    pkg_check_modules(GSTREAMER QUIET IMPORTED_TARGET gstreamer-1.0>=1.20 gstreamer-webrtc-1.0 gstreamer-app-1.0)
+    # gstreamer-video-1.0: GstVideoInfo stride parsing (appsink frames) and
+    # the force-key-unit event for the camera re-enable keyframe.
+    pkg_check_modules(GSTREAMER QUIET IMPORTED_TARGET gstreamer-1.0>=1.20 gstreamer-webrtc-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
     if(GSTREAMER_FOUND)
         set(HAVE_GSTREAMER ON)
         message(STATUS "GStreamer found — native media engine enabled")
@@ -35,6 +37,8 @@ if(NOT HAVE_GSTREAMER AND MSVC AND DEFINED ENV{GSTREAMER_ROOT})
         PATHS "${_GSTREAMER_ROOT}/lib" NO_DEFAULT_PATH)
     find_library(GSTREAMER_MSVC_SDP_LIB gstsdp-1.0
         PATHS "${_GSTREAMER_ROOT}/lib" NO_DEFAULT_PATH)
+    find_library(GSTREAMER_MSVC_VIDEO_LIB gstvideo-1.0
+        PATHS "${_GSTREAMER_ROOT}/lib" NO_DEFAULT_PATH)
     find_library(GSTREAMER_MSVC_GOBJECT_LIB gobject-2.0
         PATHS "${_GSTREAMER_ROOT}/lib" NO_DEFAULT_PATH)
     find_library(GSTREAMER_MSVC_GLIB_LIB glib-2.0
@@ -42,6 +46,7 @@ if(NOT HAVE_GSTREAMER AND MSVC AND DEFINED ENV{GSTREAMER_ROOT})
     if(GSTREAMER_CORE_INCLUDE AND GSTREAMER_GLIB_INCLUDE AND GSTREAMER_GLIBCONFIG_INCLUDE
        AND GSTREAMER_MSVC_CORE_LIB AND GSTREAMER_MSVC_BASE_LIB AND GSTREAMER_MSVC_APP_LIB
        AND GSTREAMER_MSVC_WEBRTC_LIB AND GSTREAMER_MSVC_SDP_LIB
+       AND GSTREAMER_MSVC_VIDEO_LIB
        AND GSTREAMER_MSVC_GOBJECT_LIB AND GSTREAMER_MSVC_GLIB_LIB)
         set(HAVE_GSTREAMER ON)
         set(GSTREAMER_MSVC_ROOT "${_GSTREAMER_ROOT}")
@@ -793,6 +798,7 @@ if(HAVE_GSTREAMER)
       ${GSTREAMER_MSVC_APP_LIB}
       ${GSTREAMER_MSVC_WEBRTC_LIB}
       ${GSTREAMER_MSVC_SDP_LIB}
+      ${GSTREAMER_MSVC_VIDEO_LIB}
       ${GSTREAMER_MSVC_GOBJECT_LIB}
       ${GSTREAMER_MSVC_GLIB_LIB}
     )

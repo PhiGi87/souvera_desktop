@@ -11,6 +11,7 @@
 
 #include <QJsonDocument>
 #include <QLoggingCategory>
+#include <QPointer>
 #include <QUrlQuery>
 
 Q_LOGGING_CATEGORY(lcTalkOcsApi, "souvera.talk.ocsapi")
@@ -18,6 +19,14 @@ Q_LOGGING_CATEGORY(lcTalkOcsApi, "souvera.talk.ocsapi")
 namespace OCC {
 
 namespace {
+
+/**
+ * Every ocsRequest callback captures a QPointer guard: requests cannot be
+ * cancelled, so a callback can fire after this API object (and its parent
+ * panel) was destroyed — e.g. an account switch or shutdown during a 45s
+ * long-poll. A null guard means the receiver is gone; the callback bails
+ * out instead of touching the dangling this.
+ */
 
 QString baseUrlOf(AccountState *state)
 {
@@ -68,8 +77,10 @@ void TalkOcsApi::conversationsRequest(const QString &apiBase, bool isV1Retry)
 {
     const auto url = apiBase + QStringLiteral("/room");
     qCInfo(lcTalkOcsApi) << "Fetching conversations from:" << url;
+    const QPointer<TalkOcsApi> self{this};
     OcsDavClient::ocsRequest(_accountState, "GET", url, {},
-        [this](const QJsonValue &payload, int) {
+        [this, self](const QJsonValue &payload, int) {
+            if (!self) return;
             // OCS data for Talk rooms is an ARRAY of conversation objects
             const auto data = payload.toArray();
             qCInfo(lcTalkOcsApi) << "Conversations received:" << data.size()
@@ -81,7 +92,8 @@ void TalkOcsApi::conversationsRequest(const QString &apiBase, bool isV1Retry)
             }
             emit conversationsReceived(data);
         },
-        [this, apiBase, isV1Retry, url](int status, const QString &message) {
+        [this, self, apiBase, isV1Retry, url](int status, const QString &message) {
+            if (!self) return;
             if (status == 404 && !isV1Retry) {
                 // v4 not available (older Talk server) — fall back to v1
                 qCInfo(lcTalkOcsApi) << "v4 returned 404, retrying with v1";
@@ -115,15 +127,18 @@ void TalkOcsApi::fetchSelfUser()
     const auto base = baseUrlOf(_accountState);
     if (base.isEmpty()) return;
 
+    const QPointer<TalkOcsApi> self{this};
     OcsDavClient::ocsRequest(_accountState, "GET",
         base + QStringLiteral("/ocs/v2.php/cloud/user"), {},
-        [this](const QJsonValue &payload, int) {
+        [this, self](const QJsonValue &payload, int) {
+            if (!self) return;
             const auto id = payload.toObject().value(QStringLiteral("id")).toString();
             if (!id.isEmpty()) {
                 emit selfUserReceived(id);
             }
         },
-        [this](int status, const QString &message) {
+        [this, self](int status, const QString &message) {
+            if (!self) return;
             qCWarning(lcTalkOcsApi) << "fetchSelfUser failed:" << status << message;
         });
 }
@@ -144,22 +159,27 @@ void TalkOcsApi::messagesRequest(const QString &apiBase, const QString &token, q
     }
     url.setQuery(query);
 
+    // A plain refetch returns the room's full recent-history page — the
+    // delta flag tells the panel it may replace its rendered set.
+    const QPointer<TalkOcsApi> self{this};
     OcsDavClient::ocsRequest(_accountState, "GET", url.toString(), {},
-        [this, token](const QJsonValue &payload, int) {
+        [this, self, token](const QJsonValue &payload, int) {
+            if (!self) return;
             const auto data = payload.toArray();
-            emit messagesReceived(data, token);
+            emit messagesReceived(data, token, false);
         },
-        [this, token, lastKnownId](int status, const QString &message) {
+        [this, self, token, lastKnownId](int status, const QString &message) {
+            if (!self) return;
             qCWarning(lcTalkOcsApi) << "fetchMessages failed:" << status << message;
             emit apiError(message);
         });
 }
 
-void TalkOcsApi::longPollMessages(const QString &token, qint64 lastKnownId)
+void TalkOcsApi::longPollMessages(const QString &token, qint64 lastKnownId, qint64 generation)
 {
     const auto base = baseUrlOf(_accountState);
     if (base.isEmpty() || token.isEmpty()) {
-        emit longPollFailed(token);
+        emit longPollFailed(token, generation);
         return;
     }
 
@@ -175,13 +195,19 @@ void TalkOcsApi::longPollMessages(const QString &token, qint64 lastKnownId)
     query.addQueryItem(QStringLiteral("limit"), QStringLiteral("100"));
     url.setQuery(query);
 
+    const QPointer<TalkOcsApi> self{this};
     OcsDavClient::ocsRequest(_accountState, "GET", url.toString(), {},
-        [this, token](const QJsonValue &payload, int) {
+        [this, self, token, generation](const QJsonValue &payload, int) {
+            if (!self) return;
             const auto data = payload.toArray();
-            emit messagesReceived(data, token);
-            emit longPollCompleted(token);
+            // A long-poll batch carries ONLY the messages after the
+            // caller's cursor — flagged so the panel merges instead of
+            // replacing its rendered history.
+            emit messagesReceived(data, token, true);
+            emit longPollCompleted(token, generation);
         },
-        [this, token](int status, const QString &message) {
+        [this, self, token, generation](int status, const QString &message) {
+            if (!self) return;
             // 304 is Talk's "nothing new" after the server hold window; a
             // transfer timeout (status 0) is the client-side equivalent
             // while the server was holding the connection. Both are silent
@@ -189,11 +215,11 @@ void TalkOcsApi::longPollMessages(const QString &token, qint64 lastKnownId)
             // server errors, no account) is a hard failure the panel backs
             // off from.
             if (status == 304 || status == 0) {
-                emit longPollCompleted(token);
+                emit longPollCompleted(token, generation);
                 return;
             }
             qCWarning(lcTalkOcsApi) << "longPollMessages failed:" << status << message;
-            emit longPollFailed(token);
+            emit longPollFailed(token, generation);
         },
         {}, true, 45000);
 }
@@ -217,14 +243,45 @@ void TalkOcsApi::deleteMessage(const QString &token, qint64 messageId)
     }
     const auto url = base
         + QStringLiteral("/ocs/v2.php/apps/spreed/api/v1/chat/%1/%2").arg(token).arg(messageId);
+    const QPointer<TalkOcsApi> self{this};
     OcsDavClient::ocsRequest(_accountState, "DELETE", url, {},
-        [this, token, messageId](const QJsonValue &, int) {
+        [this, self, token, messageId](const QJsonValue &, int) {
+            if (!self) return;
             qCInfo(lcTalkOcsApi) << "Message deleted:" << messageId << "in" << token;
         },
-        [this](int status, const QString &message) {
+        [this, self, token, messageId](int status, const QString &message) {
+            if (!self) return;
             qCWarning(lcTalkOcsApi) << "deleteMessage failed:" << status << message;
             emit apiError(message);
+            // The caller removed the message optimistically — tell it the
+            // server kept the message so it can render the bubble again.
+            emit messageDeleteFailed(token, messageId);
         });
+}
+
+void TalkOcsApi::markRead(const QString &token, qint64 lastReadMessageId)
+{
+    const auto base = baseUrlOf(_accountState);
+    if (base.isEmpty() || token.isEmpty() || lastReadMessageId <= 0) return;
+    // POST chat/{token}/read with a JSON body — the web client posts the
+    // read cursor to this endpoint the same way (Content-Type application/
+    // json, like startCall).
+    const auto url = base
+        + QStringLiteral("/ocs/v2.php/apps/spreed/api/v1/chat/%1/read").arg(token);
+    QJsonObject body;
+    body.insert(QStringLiteral("lastReadMessage"), lastReadMessageId);
+    const QPointer<TalkOcsApi> self{this};
+    OcsDavClient::ocsRequest(_accountState, "POST", url,
+        QJsonDocument(body).toJson(QJsonDocument::Compact),
+        [this, self, token](const QJsonValue &, int) {
+            if (!self) return;
+            emit readMarkerUpdated(token);
+        },
+        [this, self](int status, const QString &message) {
+            if (!self) return;
+            qCWarning(lcTalkOcsApi) << "markRead failed:" << status << message;
+        },
+        {{QByteArray("Content-Type"), QByteArray("application/json")}});
 }
 
 void TalkOcsApi::sendRequest(const QString &token, const QString &text, qint64 replyTo)
@@ -232,12 +289,15 @@ void TalkOcsApi::sendRequest(const QString &token, const QString &text, qint64 r
     const auto url = baseUrlOf(_accountState) + QStringLiteral("/ocs/v2.php/apps/spreed/api/v1/chat/%1").arg(token);
     // Talk API contract: form-urlencoded body with the "message" field
     // (plus "replyTo" when this message quotes another one).
+    const QPointer<TalkOcsApi> self{this};
     OcsDavClient::ocsRequest(_accountState, "POST", url, chatBody(text, replyTo),
-        [this, token](const QJsonValue &, int) {
+        [this, self, token](const QJsonValue &, int) {
+            if (!self) return;
             qCInfo(lcTalkOcsApi) << "Message sent to" << token;
             emit messageSent(token);
         },
-        [this, token](int status, const QString &message) {
+        [this, self, token](int status, const QString &message) {
+            if (!self) return;
             qCWarning(lcTalkOcsApi) << "sendMessage failed:" << status << message;
             emit apiError(message);
         },
@@ -260,15 +320,18 @@ void TalkOcsApi::joinCall(const QString &token, int flags)
     // v4 join; older servers keep the same endpoint since Talk 4.
     const auto url = base + QStringLiteral("/ocs/v2.php/apps/spreed/api/v4/room/%1/participants/active?flags=%2")
         .arg(token).arg(flags);
+    const QPointer<TalkOcsApi> self{this};
     OcsDavClient::ocsRequest(_accountState, "POST", url, {},
-        [this, token](const QJsonValue &payload, int) {
+        [this, self, token](const QJsonValue &payload, int) {
+            if (!self) return;
             // The response carries the room session id that identifies this
             // participant's call session at the signaling backend.
             const auto sessionId = payload.toObject().value(QStringLiteral("sessionId")).toString();
             qCInfo(lcTalkOcsApi) << "Call joined:" << token << "session:" << sessionId.left(8);
             emit callJoined(token, sessionId);
         },
-        [this](int status, const QString &message) {
+        [this, self](int status, const QString &message) {
+            if (!self) return;
             qCWarning(lcTalkOcsApi) << "joinCall failed:" << status << message;
             emit apiError(message);
         });
@@ -289,13 +352,16 @@ void TalkOcsApi::startCall(const QString &token, int flags, bool recordingConsen
     body.insert(QStringLiteral("silent"), false);
     body.insert(QStringLiteral("recordingConsent"), recordingConsent);
     body.insert(QStringLiteral("silentFor"), QJsonArray{});
+    const QPointer<TalkOcsApi> self{this};
     OcsDavClient::ocsRequest(_accountState, "POST", url,
         QJsonDocument(body).toJson(QJsonDocument::Compact),
-        [this, token](const QJsonValue &, int) {
+        [this, self, token](const QJsonValue &, int) {
+            if (!self) return;
             qCInfo(lcTalkOcsApi) << "Call started:" << token;
             emit callStarted(token);
         },
-        [this](int status, const QString &message) {
+        [this, self](int status, const QString &message) {
+            if (!self) return;
             qCWarning(lcTalkOcsApi) << "startCall failed:" << status << message;
             emit apiError(message);
         },
@@ -314,13 +380,16 @@ void TalkOcsApi::leaveCall(const QString &token)
     const auto callUrl = base + QStringLiteral("/ocs/v2.php/apps/spreed/api/v4/call/%1").arg(token);
     QJsonObject body;
     body.insert(QStringLiteral("all"), false);
+    const QPointer<TalkOcsApi> self{this};
     OcsDavClient::ocsRequest(_accountState, "DELETE", callUrl,
         QJsonDocument(body).toJson(QJsonDocument::Compact),
-        [this, token](const QJsonValue &, int) {
+        [this, self, token](const QJsonValue &, int) {
+            if (!self) return;
             qCInfo(lcTalkOcsApi) << "Call call-session left:" << token;
             emit callLeft(token);
         },
-        [this, token](int status, const QString &message) {
+        [this, self, token](int status, const QString &message) {
+            if (!self) return;
             qCWarning(lcTalkOcsApi) << "leaveCall (call) failed:" << status << message;
             emit callLeft(token);
         },
@@ -336,11 +405,14 @@ void TalkOcsApi::leaveRoomSession(const QString &token)
     // active). Only safe after the call leave was confirmed — while the
     // in-call flag is still set the server logs a second "left call".
     const auto url = base + QStringLiteral("/ocs/v2.php/apps/spreed/api/v4/room/%1/participants/active").arg(token);
+    const QPointer<TalkOcsApi> self{this};
     OcsDavClient::ocsRequest(_accountState, "DELETE", url, {},
-        [this, token](const QJsonValue &, int) {
+        [this, self, token](const QJsonValue &, int) {
+            if (!self) return;
             qCInfo(lcTalkOcsApi) << "Room session released:" << token;
         },
-        [this, token](int status, const QString &message) {
+        [this, self, token](int status, const QString &message) {
+            if (!self) return;
             qCWarning(lcTalkOcsApi) << "leaveRoomSession failed:" << status << message;
         });
 }
@@ -353,8 +425,10 @@ void TalkOcsApi::fetchParticipants(const QString &token)
 void TalkOcsApi::participantsRequest(const QString &apiBase, const QString &token)
 {
     const auto url = apiBase + QStringLiteral("/room/%1/participants").arg(token);
+    const QPointer<TalkOcsApi> self{this};
     OcsDavClient::ocsRequest(_accountState, "GET", url, {},
-        [this, token](const QJsonValue &payload, int) {
+        [this, self, token](const QJsonValue &payload, int) {
+            if (!self) return;
             QVector<TalkParticipant> participants;
             const auto data = payload.toArray();
             for (const auto &v : data) {
@@ -367,7 +441,8 @@ void TalkOcsApi::participantsRequest(const QString &apiBase, const QString &toke
             }
             emit participantsReceived(token, participants);
         },
-        [this, apiBase, token](int status, const QString &message) {
+        [this, self, apiBase, token](int status, const QString &message) {
+            if (!self) return;
             if (status == 404 && apiBase.contains(QStringLiteral("v1"))) {
                 participantsRequest(baseUrlOf(_accountState) + QStringLiteral("/ocs/v2.php/apps/spreed/api/v4"), token);
                 return;

@@ -11,6 +11,7 @@
 #include "theme/SouveraTheme.h"
 #include "TalkConversationModel.h"
 #include "TalkOcsApi.h"
+#include "TalkMessageFormatter.h"
 #include "TalkMessageWidget.h"
 #include "IncomingCallDialog.h"
 #include "net/SouveraAccountGate.h"
@@ -28,6 +29,7 @@
 #include <QKeyEvent>
 #include <QMessageBox>
 #include <QPainter>
+#include <QScreen>
 #include <QStyledItemDelegate>
 #include <QLabel>
 #include <QLoggingCategory>
@@ -380,14 +382,38 @@ TalkPanel::TalkPanel(QWidget *parent)
     connect(_ocsApi, &TalkOcsApi::messageSent,
             this, [this](const QString &token) {
         if (token == _currentToken) {
-            // Server confirmed: the draft can go now.
+            // Server confirmed: the draft can go now — but only if the user
+            // has not typed on top of it while the send was in flight
+            // (typed-during-send race). The reply quote was consumed by the
+            // sent message either way.
+            if (_messageInput->toPlainText().trimmed() == _pendingSentText) {
+                _messageInput->clear();
+            }
             _pendingSentText.clear();
-            _messageInput->clear();
             cancelReply();
             _lastKnownId = 0;
             _ocsApi->fetchMessages(_currentToken);
         }
     });
+    connect(_ocsApi, &TalkOcsApi::readMarkerUpdated, this, [this](const QString &token) {
+        // The server accepted the read cursor — refresh the conversations
+        // so the unread badge and the unread divider follow.
+        if (token == _currentToken) {
+            _ocsApi->fetchConversations();
+        }
+    });
+    connect(_ocsApi, &TalkOcsApi::messageDeleteFailed, this,
+            [this](const QString &token, qint64 messageId) {
+        if (token != _currentToken) return;
+        // The server rejected the delete: stop filtering the id so the next
+        // refetch renders the message again (undo the optimistic removal).
+        _pendingDeletedIds.remove(messageId);
+        _ocsApi->fetchMessages(_currentToken);
+    });
+    // The formatted-HTML cache holds theme colors — drop it on a theme
+    // switch so bubbles re-render with the new palette.
+    connect(SouveraTheme::instance(), &SouveraTheme::themeChanged,
+            this, [this]() { TalkMessageFormatter::clearCache(); });
     connect(_ocsApi, &TalkOcsApi::apiError, this, [this](const QString &message) {
         // Timeouts of background polls are transient noise — log only.
         if (message.contains(QStringLiteral("timed out"))
@@ -408,11 +434,20 @@ TalkPanel::TalkPanel(QWidget *parent)
 void TalkPanel::setAccountState(AccountState *state)
 {
     if (state == _accountState) return;
+    if (_callWindow) {
+        // An account switch must not leave a call window bound to the old
+        // account's call: close() runs the clean leave/cleanup flow.
+        _callWindow->close();
+    }
     _accountState = state;
     _ocsApi->setAccountState(state);
     if (_pollTimer) _pollTimer->stop();
     if (_convPollTimer) _convPollTimer->stop();
     if (_longPollBackoffTimer) _longPollBackoffTimer->stop();
+    // A long-poll still in flight belongs to the previous account: bump the
+    // generation so its late completion is ignored instead of freeing the
+    // slot of the NEXT account's chain (which would arm a second chain).
+    ++_longPollGeneration;
     _longPollInFlight = false;
     _longPollBackoffMs = 0;
     _longPollToken.clear();
@@ -422,6 +457,9 @@ void TalkPanel::setAccountState(AccountState *state)
     _currentToken.clear();
     _lastKnownId = 0;
     _renderedMessages = QJsonArray();
+    _pendingDeletedIds.clear();
+    _lastMarkReadByToken.clear();
+    TalkMessageFormatter::clearCache();
     _lastUnreadByToken.clear();
     _lastCallStartByToken.clear();
     _convBaselineDone = false;
@@ -513,6 +551,8 @@ void TalkPanel::setupUi()
     chatHeaderLayout->setContentsMargins(Metrics::CardMargin, Metrics::SpacingS, Metrics::CardMargin, Metrics::SpacingS);
     _chatHeaderLabel = new QLabel(QStringLiteral("W\u00E4hle einen Chat"), chatHeader);
     _chatHeaderLabel->setObjectName(QStringLiteral("PanelTitle"));
+    // Display names are remote data — never let them become rich text.
+    _chatHeaderLabel->setTextFormat(Qt::PlainText);
     chatHeaderLayout->addWidget(_chatHeaderLabel);
     chatHeaderLayout->addStretch();
     chatLayout->addWidget(chatHeader);
@@ -545,6 +585,8 @@ void TalkPanel::setupUi()
     replyLayout->setSpacing(6);
     _replyLabel = new QLabel(_replyBar);
     _replyLabel->setWordWrap(true);
+    // Author and snippet are remote data — never let them become rich text.
+    _replyLabel->setTextFormat(Qt::PlainText);
     replyLayout->addWidget(_replyLabel, 1);
     auto *cancelReplyBtn = new QPushButton(QStringLiteral("\u2715"), _replyBar);
     cancelReplyBtn->setObjectName(QStringLiteral("PanelSecondaryBtn"));
@@ -586,7 +628,13 @@ void TalkPanel::setupUi()
             });
         }
         _emojiPicker->adjustSize();
-        _emojiPicker->move(emojiBtn->mapToGlobal(QPoint(0, -_emojiPicker->height() - 6)));
+        auto pos = emojiBtn->mapToGlobal(QPoint(0, -_emojiPicker->height() - 6));
+        // Keep the popup inside the available screen area — the button can
+        // sit right at a screen edge.
+        const auto available = emojiBtn->screen()->availableGeometry();
+        pos.setX(qBound(available.left(), pos.x(), available.right() - _emojiPicker->width() + 1));
+        pos.setY(qBound(available.top(), pos.y(), available.bottom() - _emojiPicker->height() + 1));
+        _emojiPicker->move(pos);
         _emojiPicker->show();
     });
 
@@ -626,6 +674,8 @@ void TalkPanel::setupUi()
     _apiStatusLabel = new QLabel(this);
     _apiStatusLabel->setObjectName(QStringLiteral("MailStatusLabel"));
     _apiStatusLabel->setFixedHeight(0);
+    // Status/error texts carry server response previews — plain text only.
+    _apiStatusLabel->setTextFormat(Qt::PlainText);
     layout->addWidget(_apiStatusLabel);
 
     connect(_conversationList, &QListView::clicked, this, [this]() { onConversationSelected(); });
@@ -685,6 +735,10 @@ void TalkPanel::onConversationSelected()
     _currentToken = token;
     _lastKnownId = 0;
     _renderedMessages = QJsonArray();
+    // The pending-delete filter and the format cache are room-session
+    // state — a room switch drops them.
+    _pendingDeletedIds.clear();
+    TalkMessageFormatter::clearCache();
     cancelReply();
     _chatHeaderLabel->setText(displayName);
     updateCallButtonText();
@@ -783,6 +837,14 @@ void TalkPanel::startCall(bool muted)
         _callWindow->setMicrophoneInitiallyMuted(true);
     }
     _callWindowToken = token;
+    // The room claim must be released when the window dies on any path —
+    // including the apiError "Ended" close, which never produces a
+    // callLeft for this room.
+    connect(_callWindow, &CallWindow::destroyed, this, [this, token]() {
+        if (_callWindowToken == token) {
+            _callWindowToken.clear();
+        }
+    });
     _callWindow->show();
     // Pass the room session id to the call window when the REST join responds.
     connect(_ocsApi, &TalkOcsApi::callJoined, this,
@@ -799,12 +861,16 @@ void TalkPanel::stopBackgroundWork()
     if (_pollTimer) _pollTimer->stop();
     if (_convPollTimer) _convPollTimer->stop();
     if (_longPollBackoffTimer) _longPollBackoffTimer->stop();
+    ++_longPollGeneration;
     _longPollInFlight = false;
     _longPollBackoffMs = 0;
     _longPollToken.clear();
     _currentToken.clear();
     _lastKnownId = 0;
     _renderedMessages = QJsonArray();
+    _pendingDeletedIds.clear();
+    _lastMarkReadByToken.clear();
+    TalkMessageFormatter::clearCache();
     _pendingSentText.clear();
     cancelReply();
     _pendingOpenToken.clear();
@@ -880,7 +946,12 @@ void TalkPanel::deleteMessage(qint64 messageId)
     if (static_cast<qint64>(_replyTarget.value(QStringLiteral("id")).toDouble()) == messageId) {
         cancelReply();
     }
-    // Optimistic removal — a full-page refetch restores the message if the
+    // The id stays filtered from every merge and full-page replace until
+    // the delete is confirmed (a plain page no longer listing it) or
+    // rejected (messageDeleteFailed re-renders it) — an in-flight refetch
+    // must not resurrect the bubble. The set dies with the room session.
+    _pendingDeletedIds.insert(messageId);
+    // Optimistic removal — messageDeleteFailed restores the message if the
     // server rejects the delete (apiError is shown in that case).
     for (int i = 0; i < _renderedMessages.size(); ++i) {
         if (messageIdOf(_renderedMessages.at(i).toObject()) == messageId) {
@@ -945,11 +1016,20 @@ void TalkPanel::armLongPoll()
     if (_lastKnownId <= 0) return; // wait for the initial page to set the cursor
     _longPollInFlight = true;
     _longPollToken = _currentToken;
-    _ocsApi->longPollMessages(_currentToken, _lastKnownId);
+    // The generation rides with the request; its completion echoes it back
+    // so completions of requests superseded by an account switch or
+    // shutdown are ignored instead of freeing the CURRENT chain's slot.
+    _ocsApi->longPollMessages(_currentToken, _lastKnownId, _longPollGeneration);
 }
 
-void TalkPanel::onLongPollCompleted(const QString &token)
+void TalkPanel::onLongPollCompleted(const QString &token, qint64 generation)
 {
+    if (generation != _longPollGeneration) {
+        // Stale completion of a superseded request (account switch /
+        // shutdown bumped the generation): ignore it — the slot may
+        // already belong to a newer chain.
+        return;
+    }
     if (token != _longPollToken) {
         // Orphaned response from a previous room: it kept the single slot
         // busy, so free it and (re)arm the chain for the room that is open
@@ -967,8 +1047,9 @@ void TalkPanel::onLongPollCompleted(const QString &token)
     armLongPoll();
 }
 
-void TalkPanel::onLongPollFailed(const QString &token)
+void TalkPanel::onLongPollFailed(const QString &token, qint64 generation)
 {
+    if (generation != _longPollGeneration) return; // stale request
     if (token != _longPollToken) return; // stale response from a previous room
     _longPollInFlight = false;
     _longPollToken.clear();
@@ -984,6 +1065,19 @@ void TalkPanel::onLongPollFailed(const QString &token)
 void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
 {
     _conversationModel->setConversations(conversations);
+    // The model reset dropped the list selection — restore the highlight
+    // of the open room. setCurrentIndex() does not emit clicked(), so this
+    // never re-triggers the room load.
+    if (!_currentToken.isEmpty()) {
+        const auto *model = _conversationModel;
+        for (int row = 0; row < model->rowCount(); ++row) {
+            const auto idx = model->index(row, 0);
+            if (idx.data(TalkConversationModel::TokenRole).toString() == _currentToken) {
+                _conversationList->setCurrentIndex(idx);
+                break;
+            }
+        }
+    }
     updateCallButtonText();
     if (conversations.isEmpty()) {
         setApiStatus(QStringLiteral("Keine Chats gefunden. Ist Nextcloud Talk (Souvera Link) auf dem Server aktiv?"));
@@ -993,6 +1087,7 @@ void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
     qCInfo(lcTalkPanel) << "Conversations updated:" << conversations.size();
 
     const auto baseline = !_convBaselineDone;
+    bool chimeDue = false;
     qint64 totalUnread = 0;
 
     for (const auto &convVal : conversations) {
@@ -1027,8 +1122,9 @@ void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
                     tray->showMessage(QStringLiteral("Neue Nachricht"), body,
                                       QSystemTrayIcon::Information);
                 }
-                // Quiet two-tone chime, same condition as the tray message.
-                playNewMessagePing(this);
+                // Quiet two-tone chime, same condition as the tray message —
+                // played once per poll cycle after the loop.
+                chimeDue = true;
             }
         }
         _lastUnreadByToken.insert(token, unread);
@@ -1054,6 +1150,12 @@ void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
         }
     }
 
+    // At most ONE chime per conversation-poll cycle, even when several
+    // rooms lit up at once.
+    if (chimeDue) {
+        playNewMessagePing(this);
+    }
+
     if (baseline) {
         _convBaselineDone = true;
     }
@@ -1069,7 +1171,7 @@ void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
     }
 }
 
-void TalkPanel::onMessagesReceived(const QJsonArray &messages, const QString &token)
+void TalkPanel::onMessagesReceived(const QJsonArray &messages, const QString &token, bool isLongPollDelta)
 {
     if (token != _currentToken) return;
 
@@ -1082,21 +1184,41 @@ void TalkPanel::onMessagesReceived(const QJsonArray &messages, const QString &to
 
     // Rebuild only when something actually arrived — the 5s poll returns the
     // same page constantly, and rebuilding would yank the view to the bottom
-    // and destroy text selection / scroll position. Message ids are unique
-    // per room, so a batch max above our cursor means the batch contains at
-    // least one message that is not rendered yet.
+    // and destroy text selection / scroll position.
     qint64 maxIdInBatch = 0;
     for (const auto &msgVal : messages) {
         const auto id = messageIdOf(msgVal.toObject());
         if (id > maxIdInBatch) maxIdInBatch = id;
     }
+
+    if (!isLongPollDelta) {
+        // A plain page mirrors the server's recent history: pending-deleted
+        // ids still listed stay filtered (delete in flight), ids no longer
+        // listed are confirmed deleted and stop being filtered.
+        QSet<qint64> presentIds;
+        presentIds.reserve(messages.size());
+        for (const auto &msgVal : messages) {
+            presentIds.insert(messageIdOf(msgVal.toObject()));
+        }
+        _pendingDeletedIds.intersect(presentIds);
+    }
+
     if (maxIdInBatch > _lastKnownId) {
-        // A long-poll batch carries ONLY the messages after our cursor, a
-        // plain page refetch carries the full recent history. Merge deltas
-        // into the rendered set so older bubbles stay on screen; a full page
-        // replaces the set so server-side deletions disappear again.
-        if (messages.size() >= PlainPageLimit) {
-            _renderedMessages = messages;
+        // A long-poll batch carries ONLY the messages after our cursor
+        // (isLongPollDelta); a plain page refetch carries the full recent
+        // history. Merge deltas into the rendered set so older bubbles stay
+        // on screen; a full LIMIT-sized page replaces the set so
+        // server-side deletions disappear again. The size guard keeps short
+        // plain pages (the 5s backoff-poll refresh) merging instead of
+        // shrinking the view.
+        if (!isLongPollDelta && messages.size() >= PlainPageLimit) {
+            QJsonArray filtered;
+            for (const auto &msgVal : messages) {
+                if (!_pendingDeletedIds.contains(messageIdOf(msgVal.toObject()))) {
+                    filtered.append(msgVal);
+                }
+            }
+            _renderedMessages = filtered;
         } else {
             QHash<qint64, QJsonObject> byId;
             byId.reserve(_renderedMessages.size() + messages.size());
@@ -1106,7 +1228,11 @@ void TalkPanel::onMessagesReceived(const QJsonArray &messages, const QString &to
             }
             for (const auto &v : messages) {
                 const auto obj = v.toObject();
-                byId.insert(messageIdOf(obj), obj);
+                const auto id = messageIdOf(obj);
+                // A message whose delete is pending never re-enters the
+                // rendered set.
+                if (_pendingDeletedIds.contains(id)) continue;
+                byId.insert(id, obj);
             }
             auto list = byId.values();
             std::sort(list.begin(), list.end(), [](const QJsonObject &a, const QJsonObject &b) {
@@ -1142,9 +1268,33 @@ void TalkPanel::onMessagesReceived(const QJsonArray &messages, const QString &to
 
     setApiStatus(QString());
 
+    // Keep the server read cursor current while the room is open and the
+    // panel visible — that is what clears the unread badge; the
+    // readMarkerUpdated handler refetches the conversations for it.
+    markRoomReadIfVisible();
+
     // The cursor may just have become valid (first page of a fresh room):
     // (re)arm the long-poll chain — every guard lives inside armLongPoll().
     armLongPoll();
+}
+
+void TalkPanel::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    // Becoming visible may catch up on messages that arrived while the
+    // panel was hidden — bring the read cursor up to date.
+    markRoomReadIfVisible();
+}
+
+void TalkPanel::markRoomReadIfVisible()
+{
+    if (_currentToken.isEmpty() || !isVisible() || _renderedMessages.isEmpty()) return;
+    // The rendered batch is ascending; its last message is the newest.
+    const auto newestId = messageIdOf(_renderedMessages.last().toObject());
+    if (newestId <= _lastMarkReadByToken.value(_currentToken, 0)) return;
+    qCInfo(lcTalkPanel) << "Marking room read up to message" << newestId;
+    _lastMarkReadByToken.insert(_currentToken, newestId);
+    _ocsApi->markRead(_currentToken, newestId);
 }
 
 void TalkPanel::rebuildChatArea(const QJsonArray &messages)

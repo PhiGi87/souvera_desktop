@@ -17,6 +17,7 @@
 #include <gst/app/app.h>
 #include <gst/gst.h>
 #include <gst/sdp/sdp.h>
+#include <gst/video/video.h>
 #include <gst/webrtc/webrtc.h>
 
 Q_LOGGING_CATEGORY(lcTalkMediaEngine, "souvera.talk.mediaengine", QtInfoMsg)
@@ -25,8 +26,10 @@ namespace OCC {
 
 namespace {
 constexpr auto kWebrtcbinName = "talk-sendrecv";
-constexpr auto kVideoAppsinkName = "remote-video-sink";
 constexpr auto kVideoValveName = "video-valve";
+constexpr auto kVideoEncoderName = "video-enc"; //!< vp8enc name, target of the re-enable keyframe force
+constexpr auto kAudioMuteName = "audio-mute";   //!< dedicated volume element carrying the mic mute
+constexpr int kSubscriberDeadWatchMs = 10000;   //!< ICE failed/disconnected grace before teardown
 constexpr double kTwoPi = 6.28318530717958647692;
 
 // Per-session context threaded through the promise callbacks: the MCU uses
@@ -106,6 +109,60 @@ const char *iceConnectionStateName(GstWebRTCICEConnectionState state)
     default: return "unknown";
     }
 }
+
+// True when an ICE connection state marks a dead or dying session.
+bool iceConnectionStateDead(GstWebRTCICEConnectionState state)
+{
+    return state == GST_WEBRTC_ICE_CONNECTION_STATE_FAILED
+        || state == GST_WEBRTC_ICE_CONNECTION_STATE_DISCONNECTED
+        || state == GST_WEBRTC_ICE_CONNECTION_STATE_CLOSED;
+}
+
+// Unlinks every source pad of the element from its peer. Used before
+// removing stopped elements from the pipeline so no dangling pad links
+// survive the teardown (only src pads are unlinked, so every link is
+// detached exactly once).
+void unlinkAllPads(GstElement *element)
+{
+    auto *it = gst_element_iterate_pads(element);
+    GValue item = G_VALUE_INIT;
+    while (gst_iterator_next(it, &item) == GST_ITERATOR_OK) {
+        auto *pad = GST_PAD(g_value_get_object(&item));
+        if (GST_PAD_IS_SRC(pad)) {
+            auto *peer = gst_pad_get_peer(pad);
+            if (peer) {
+                gst_pad_unlink(pad, peer);
+                gst_object_unref(peer);
+            }
+        }
+        g_value_reset(&item);
+    }
+    g_value_unset(&item);
+    gst_iterator_free(it);
+}
+
+// Detaches newPad's peer if a boundary link exists (used when rolling a
+// partially built decode chain back after a failed link).
+void unlinkPadPeer(GstPad *newPad)
+{
+    auto *peer = gst_pad_get_peer(newPad);
+    if (peer) {
+        gst_pad_unlink(newPad, peer);
+        gst_object_unref(peer);
+    }
+}
+
+// Stops and removes a rolled-back decode chain from its bin. The elements
+// were bin-owned (floating refs sunk by gst_bin_add), so removal frees them.
+void removeChainFromBin(GstBin *bin, const QVector<GstElement *> &elements)
+{
+    for (auto *el : elements) {
+        gst_element_set_state(el, GST_STATE_NULL);
+    }
+    for (auto *el : elements) {
+        gst_bin_remove(bin, el);
+    }
+}
 } // namespace
 
 TalkMediaEngine::TalkMediaEngine(TalkSignalingClient *signaling, QObject *parent)
@@ -147,10 +204,13 @@ void TalkMediaEngine::setMicrophoneEnabled(bool enabled)
 {
     _micEnabled = enabled;
     if (_pipeline) {
-        auto *src = gst_bin_get_by_name(GST_BIN(_pipeline), "audio-src");
-        if (src) {
-            g_object_set(src, "mute", !enabled, nullptr);
-            gst_object_unref(src);
+        // The mute lives on the dedicated named volume element in the
+        // send chain: the capture source can be autoaudiosrc — a bin
+        // without a "mute" property — so targeting it silently failed.
+        auto *mute = gst_bin_get_by_name(GST_BIN(_pipeline), kAudioMuteName);
+        if (mute) {
+            g_object_set(mute, "mute", gboolean(!enabled), nullptr);
+            gst_object_unref(mute);
         }
     }
 }
@@ -170,6 +230,27 @@ void TalkMediaEngine::setCameraEnabled(bool enabled)
     }
     g_object_set(valve, "drop", gboolean(!enabled), nullptr);
     gst_object_unref(valve);
+    if (enabled) {
+        // The stalled encoder resumes with a delta frame against the
+        // stale reference, smearing the picture until the next natural
+        // keyframe: force one as the stream resumes.
+        auto *enc = gst_bin_get_by_name(GST_BIN(_pipeline), kVideoEncoderName);
+        if (enc) {
+            auto *encSink = gst_element_get_static_pad(enc, "sink");
+            if (encSink) {
+                auto *event = gst_video_event_new_downstream_force_key_unit(
+                    GST_CLOCK_TIME_NONE, GST_CLOCK_TIME_NONE, GST_CLOCK_TIME_NONE,
+                    FALSE, 0);
+                if (event) {
+                    gst_pad_send_event(encSink, event);
+                } else {
+                    qCWarning(lcTalkMediaEngine) << "Force key unit event creation failed, camera re-enable may show artifacts";
+                }
+                gst_object_unref(encSink);
+            }
+            gst_object_unref(enc);
+        }
+    }
 }
 
 gboolean TalkMediaEngine::onBusMessageCb(GstBus *, GstMessage *msg, gpointer user_data)
@@ -245,24 +326,54 @@ void TalkMediaEngine::buildPipeline()
     _busWatchId = gst_bus_add_watch(bus, &TalkMediaEngine::onBusMessageCb, this);
     gst_object_unref(bus);
 
-    // Audio send
+    // Audio send. The mute lives in a dedicated named volume element: the
+    // capture source can be autoaudiosrc — a bin without a "mute" property
+    // — so muting the source warned and did nothing while the UI showed
+    // muted (H1).
     auto *audiosrc = createSourceElement(true);
     if (audiosrc) gst_object_ref_sink(audiosrc);
     if (audiosrc) {
-        // Name the source so setMicrophoneEnabled() can find it by name —
+        // Name the source so it is identifiable in diagnostics —
         // device-created elements get auto names otherwise.
         gst_element_set_name(audiosrc, "audio-src");
         auto *conv = gst_element_factory_make("audioconvert", nullptr);
         auto *resample = gst_element_factory_make("audioresample", nullptr);
+        auto *mute = gst_element_factory_make("volume", kAudioMuteName);
         auto *queue = gst_element_factory_make("queue", nullptr);
         auto *enc = gst_element_factory_make("opusenc", nullptr);
         auto *pay = gst_element_factory_make("rtpopuspay", nullptr);
-        gst_bin_add_many(GST_BIN(_pipeline), audiosrc, conv, resample, queue, enc, pay, nullptr);
-        gst_element_link_many(audiosrc, conv, resample, queue, enc, pay, nullptr);
-        auto *srcPad = gst_element_get_static_pad(pay, "src");
-        auto *sinkPad = gst_element_request_pad_simple(_webrtcbin, "sink_%u");
-        gst_pad_link(srcPad, sinkPad);
-        gst_object_unref(srcPad); gst_object_unref(sinkPad);
+        if (conv && resample && mute && queue && enc && pay) {
+            gst_bin_add_many(GST_BIN(_pipeline), audiosrc, conv, resample, mute, queue, enc, pay, nullptr);
+            const bool linked = gst_element_link_many(audiosrc, conv, resample, mute, queue, enc, pay, nullptr);
+            if (!linked) {
+                qCWarning(lcTalkMediaEngine) << "Audio send chain link failed, outgoing audio may be dead";
+            }
+            // Apply the initial mute state at build time: the mic toggle can
+            // be used before the engine starts ("Stumm beitreten") and a
+            // pre-start mute must stick (L10).
+            g_object_set(mute, "mute", gboolean(!_micEnabled), nullptr);
+            if (!_micEnabled) {
+                qCInfo(lcTalkMediaEngine) << "Microphone mute applied at pipeline build";
+            }
+            auto *srcPad = gst_element_get_static_pad(pay, "src");
+            auto *sinkPad = gst_element_request_pad_simple(_webrtcbin, "sink_%u");
+            const auto padLink = gst_pad_link(srcPad, sinkPad);
+            if (GST_PAD_LINK_FAILED(padLink)) {
+                qCWarning(lcTalkMediaEngine) << "Audio send pad link failed:"
+                                             << gst_pad_link_get_name(padLink);
+            }
+            gst_object_unref(srcPad);
+            gst_object_unref(sinkPad);
+        } else {
+            qCWarning(lcTalkMediaEngine) << "Audio send chain elements unavailable, audio send disabled";
+            if (conv) gst_object_unref(conv);
+            if (resample) gst_object_unref(resample);
+            if (mute) gst_object_unref(mute);
+            if (queue) gst_object_unref(queue);
+            if (enc) gst_object_unref(enc);
+            if (pay) gst_object_unref(pay);
+            gst_object_unref(audiosrc);
+        }
     } else {
         qCWarning(lcTalkMediaEngine) << "No audio source, audio send disabled";
     }
@@ -287,41 +398,60 @@ void TalkMediaEngine::buildPipeline()
             qCWarning(lcTalkMediaEngine) << "No valve element, camera toggle cannot gate the stream";
         }
         auto *queue = gst_element_factory_make("queue", nullptr);
-        auto *enc = gst_element_factory_make("vp8enc", nullptr);
-        g_object_set(enc, "deadline", 1, "cpu-used", 8, "threads", 2, nullptr);
+        // Named so the re-enable path can push the keyframe force event at it.
+        auto *enc = gst_element_factory_make("vp8enc", kVideoEncoderName);
         auto *pay = gst_element_factory_make("rtpvp8pay", nullptr);
-        g_object_set(pay, "mtu", 1200, nullptr);
-        if (valve) {
-            gst_bin_add_many(GST_BIN(_pipeline), videosrc, conv, scale, rate, capsflt, valve, queue, enc, pay, nullptr);
-            gst_element_link_many(videosrc, conv, scale, rate, capsflt, valve, queue, enc, pay, nullptr);
-        } else {
-            gst_bin_add_many(GST_BIN(_pipeline), videosrc, conv, scale, rate, capsflt, queue, enc, pay, nullptr);
-            gst_element_link_many(videosrc, conv, scale, rate, capsflt, queue, enc, pay, nullptr);
+        if (enc) {
+            g_object_set(enc, "deadline", 1, "cpu-used", 8, "threads", 2, nullptr);
         }
-        auto *srcPad = gst_element_get_static_pad(pay, "src");
-        auto *sinkPad = gst_element_request_pad_simple(_webrtcbin, "sink_%u");
-        gst_pad_link(srcPad, sinkPad);
-        gst_object_unref(srcPad); gst_object_unref(sinkPad);
+        if (pay) {
+            g_object_set(pay, "mtu", 1200, nullptr);
+        }
+        if (conv && scale && rate && capsflt && queue && enc && pay) {
+            if (valve) {
+                gst_bin_add_many(GST_BIN(_pipeline), videosrc, conv, scale, rate, capsflt, valve, queue, enc, pay, nullptr);
+                const bool linked = gst_element_link_many(videosrc, conv, scale, rate, capsflt, valve, queue, enc, pay, nullptr);
+                if (!linked) {
+                    qCWarning(lcTalkMediaEngine) << "Video send chain link failed, outgoing video may be dead";
+                }
+            } else {
+                gst_bin_add_many(GST_BIN(_pipeline), videosrc, conv, scale, rate, capsflt, queue, enc, pay, nullptr);
+                const bool linked = gst_element_link_many(videosrc, conv, scale, rate, capsflt, queue, enc, pay, nullptr);
+                if (!linked) {
+                    qCWarning(lcTalkMediaEngine) << "Video send chain link failed, outgoing video may be dead";
+                }
+            }
+            auto *srcPad = gst_element_get_static_pad(pay, "src");
+            auto *sinkPad = gst_element_request_pad_simple(_webrtcbin, "sink_%u");
+            const auto padLink = gst_pad_link(srcPad, sinkPad);
+            if (GST_PAD_LINK_FAILED(padLink)) {
+                qCWarning(lcTalkMediaEngine) << "Video send pad link failed:"
+                                             << gst_pad_link_get_name(padLink);
+            }
+            gst_object_unref(srcPad);
+            gst_object_unref(sinkPad);
+        } else {
+            qCWarning(lcTalkMediaEngine) << "Video send chain elements unavailable, video send disabled";
+            if (conv) gst_object_unref(conv);
+            if (scale) gst_object_unref(scale);
+            if (rate) gst_object_unref(rate);
+            if (capsflt) gst_object_unref(capsflt);
+            if (valve) gst_object_unref(valve);
+            if (queue) gst_object_unref(queue);
+            if (enc) gst_object_unref(enc);
+            if (pay) gst_object_unref(pay);
+            gst_object_unref(videosrc);
+        }
     } else {
         qCWarning(lcTalkMediaEngine) << "No video source, video send disabled";
     }
 
     // Remote media: handle pad-added on webrtcbin for incoming streams.
+    // Each video pad gets its own appsink in the pad-added handler (one
+    // shared sink could take only a single link — group video was lost
+    // after the first stream, M2).
     g_signal_connect(_webrtcbin, "pad-added",
         G_CALLBACK(&TalkMediaEngine::onWebrtcPadAddedCb), this);
-
-    // Video receive: appsink → QImage
-    auto *videosink = gst_element_factory_make("appsink", kVideoAppsinkName);
-    if (videosink) {
-        g_object_set(videosink, "emit-signals", TRUE, "sync", FALSE,
-                     "max-buffers", 2, "drop", TRUE, nullptr);
-        auto *caps = gst_caps_from_string("video/x-raw,format=RGB");
-        g_object_set(videosink, "caps", caps, nullptr);
-        gst_caps_unref(caps);
-        gst_bin_add(GST_BIN(_pipeline), videosink);
-        g_signal_connect(videosink, "new-sample",
-            G_CALLBACK(&TalkMediaEngine::onVideoAppsinkCb), this);
-    }
 
     _negotiationHandlerId = g_signal_connect(_webrtcbin, "on-negotiation-needed",
         G_CALLBACK(&TalkMediaEngine::onNegotiationNeededCb), this);
@@ -341,16 +471,26 @@ void TalkMediaEngine::buildPipeline()
 
 void TalkMediaEngine::destroyPipeline()
 {
+    // Remove the bus watch before unref'ing the pipeline: the watch source
+    // holds no ref on the pipeline, but messages could still be dispatched
+    // on a freed pipeline when the source outlives it (L1).
+    if (_busWatchId) {
+        g_source_remove(_busWatchId);
+        _busWatchId = 0;
+    }
     if (_pipeline) {
         gst_element_set_state(_pipeline, GST_STATE_NULL);
         gst_object_unref(_pipeline);
         _pipeline = nullptr;
         _webrtcbin = nullptr;
     }
-    if (_busWatchId) {
-        g_source_remove(_busWatchId);
-        _busWatchId = 0;
+    for (auto *watch : _subscriberWatch) {
+        watch->stop();
+        watch->deleteLater();
     }
+    _subscriberWatch.clear();
+    // The chain elements were owned by the destroyed pipeline.
+    _subscriberChain.clear();
     _subscribers.clear();
     _awaitingPublisherOffer = false;
     // The publisher session id belonged to the destroyed webrtcbin: without
@@ -365,14 +505,24 @@ void TalkMediaEngine::destroyPipeline()
 // webrtcbin callbacks
 // ---------------------------------------------------------------------------
 
-void TalkMediaEngine::onWebrtcPadAddedCb(GstElement *wb, GstPad *newPad, gpointer)
+void TalkMediaEngine::onWebrtcPadAddedCb(GstElement *wb, GstPad *newPad, gpointer user_data)
 {
+    auto *self = static_cast<TalkMediaEngine *>(user_data);
     auto *parent = gst_element_get_parent(wb); // transfer full
     if (!parent) return;
     auto *bin = GST_BIN(parent);
+    // Subscriber sessions record their decode chains so a dead session can
+    // be torn down individually (removeSubscriber). The publisher session
+    // is never torn down alone, its chains live until destroyPipeline.
+    const bool isSubscriber = self && (wb != self->_webrtcbin);
 
     auto *caps = gst_pad_get_current_caps(newPad);
     if (!caps) caps = gst_pad_query_caps(newPad, nullptr);
+    if (!caps) {
+        qCWarning(lcTalkMediaEngine) << "Remote media pad without caps, dropping stream";
+        gst_object_unref(parent);
+        return;
+    }
     auto *st = gst_caps_get_structure(caps, 0);
     const gchar *media = gst_structure_get_string(st, "media");
     const bool isAudio = media && g_strcmp0(media, "audio") == 0;
@@ -390,22 +540,34 @@ void TalkMediaEngine::onWebrtcPadAddedCb(GstElement *wb, GstPad *newPad, gpointe
         auto *sink = createElementForDevice(true, true, &routedDevice);
         if (depay && dec && conv && resample && sink) {
             gst_bin_add_many(bin, depay, dec, conv, resample, sink, nullptr);
-            gst_element_link_many(depay, dec, conv, resample, sink, nullptr);
+            const bool chainLinked = gst_element_link_many(depay, dec, conv, resample, sink, nullptr);
             auto *sp = gst_element_get_static_pad(depay, "sink");
-            gst_pad_link(newPad, sp);
+            const auto padLink = gst_pad_link(newPad, sp);
             gst_object_unref(sp);
-            gst_element_sync_state_with_parent(depay);
-            gst_element_sync_state_with_parent(dec);
-            gst_element_sync_state_with_parent(conv);
-            gst_element_sync_state_with_parent(resample);
-            gst_element_sync_state_with_parent(sink);
-            if (!routedDevice.isEmpty()) {
-                qCInfo(lcTalkMediaEngine) << "Remote audio routed to device:"
-                                          << routedDevice << "(matched)";
+            if (!chainLinked || GST_PAD_LINK_FAILED(padLink)) {
+                qCWarning(lcTalkMediaEngine) << "Audio decode chain link failed:"
+                    << (chainLinked ? gst_pad_link_get_name(padLink)
+                                    : "element link failed")
+                    << ", dropping remote audio";
+                unlinkPadPeer(newPad);
+                removeChainFromBin(bin, {depay, dec, conv, resample, sink});
             } else {
-                qCInfo(lcTalkMediaEngine) << "Remote audio routed to system default (fallback)";
+                gst_element_sync_state_with_parent(depay);
+                gst_element_sync_state_with_parent(dec);
+                gst_element_sync_state_with_parent(conv);
+                gst_element_sync_state_with_parent(resample);
+                gst_element_sync_state_with_parent(sink);
+                if (isSubscriber) {
+                    self->_subscriberChain[wb].append({depay, dec, conv, resample, sink});
+                }
+                if (!routedDevice.isEmpty()) {
+                    qCInfo(lcTalkMediaEngine) << "Remote audio routed to device:"
+                                              << routedDevice << "(matched)";
+                } else {
+                    qCInfo(lcTalkMediaEngine) << "Remote audio routed to system default (fallback)";
+                }
+                qCInfo(lcTalkMediaEngine) << "Remote audio pad linked via opus decode chain";
             }
-            qCInfo(lcTalkMediaEngine) << "Remote audio pad linked via opus decode chain";
         } else {
             qCWarning(lcTalkMediaEngine) << "Audio decode chain unavailable, dropping remote audio";
             if (depay) gst_object_unref(depay);
@@ -418,24 +580,48 @@ void TalkMediaEngine::onWebrtcPadAddedCb(GstElement *wb, GstPad *newPad, gpointe
         auto *depay = gst_element_factory_make("rtpvp8depay", nullptr);
         auto *dec = gst_element_factory_make("vp8dec", nullptr);
         auto *conv = gst_element_factory_make("videoconvert", nullptr);
-        auto *sink = gst_bin_get_by_name(bin, kVideoAppsinkName);
+        // A fresh appsink per video pad, wired to the shared remote frame
+        // signal: the previously shared sink pad could take only one link,
+        // so every video stream after the first was lost (M2).
+        auto *sink = gst_element_factory_make("appsink", nullptr);
+        if (sink) {
+            g_object_set(sink, "emit-signals", TRUE, "sync", FALSE,
+                         "max-buffers", 2, "drop", TRUE, nullptr);
+            auto *sinkCaps = gst_caps_from_string("video/x-raw,format=RGB");
+            g_object_set(sink, "caps", sinkCaps, nullptr);
+            gst_caps_unref(sinkCaps);
+            g_signal_connect(sink, "new-sample",
+                G_CALLBACK(&TalkMediaEngine::onVideoAppsinkCb), self);
+        }
         if (depay && dec && conv && sink) {
-            gst_bin_add_many(bin, depay, dec, conv, nullptr);
-            gst_element_link_many(depay, dec, conv, sink, nullptr);
+            gst_bin_add_many(bin, depay, dec, conv, sink, nullptr);
+            const bool chainLinked = gst_element_link_many(depay, dec, conv, sink, nullptr);
             auto *sp = gst_element_get_static_pad(depay, "sink");
-            gst_pad_link(newPad, sp);
+            const auto padLink = gst_pad_link(newPad, sp);
             gst_object_unref(sp);
-            gst_element_sync_state_with_parent(depay);
-            gst_element_sync_state_with_parent(dec);
-            gst_element_sync_state_with_parent(conv);
-            qCInfo(lcTalkMediaEngine) << "Remote video pad linked via vp8 decode chain";
+            if (!chainLinked || GST_PAD_LINK_FAILED(padLink)) {
+                qCWarning(lcTalkMediaEngine) << "Video decode chain link failed:"
+                    << (chainLinked ? gst_pad_link_get_name(padLink)
+                                    : "element link failed")
+                    << ", dropping remote video";
+                unlinkPadPeer(newPad);
+                removeChainFromBin(bin, {depay, dec, conv, sink});
+            } else {
+                gst_element_sync_state_with_parent(depay);
+                gst_element_sync_state_with_parent(dec);
+                gst_element_sync_state_with_parent(conv);
+                if (isSubscriber) {
+                    self->_subscriberChain[wb].append({depay, dec, conv, sink});
+                }
+                qCInfo(lcTalkMediaEngine) << "Remote video pad linked via vp8 decode chain";
+            }
         } else {
             qCWarning(lcTalkMediaEngine) << "Video decode chain unavailable, dropping remote video";
             if (depay) gst_object_unref(depay);
             if (dec) gst_object_unref(dec);
             if (conv) gst_object_unref(conv);
+            if (sink) gst_object_unref(sink);
         }
-        if (sink) gst_object_unref(sink);
     }
     gst_object_unref(parent);
 }
@@ -567,12 +753,92 @@ void TalkMediaEngine::onIceGatheringStateNotifyCb(GObject *object, GParamSpec *,
 }
 
 void TalkMediaEngine::onIceConnectionStateNotifyCb(GObject *object, GParamSpec *,
-                                                   gpointer)
+                                                   gpointer user_data)
 {
+    auto *self = static_cast<TalkMediaEngine *>(user_data);
     GstWebRTCICEConnectionState state;
     g_object_get(object, "ice-connection-state", &state, nullptr);
     qCInfo(lcTalkMediaEngine) << "ICE connection state:" << int(state)
                               << iceConnectionStateName(state);
+    // Subscriber sessions get a dead-connection watch (M1). The state is
+    // routed to the Qt thread keyed by the session id; the handler ignores
+    // ids that are not live subscriber sessions, so a destroyed pipeline
+    // or the publisher session is never touched.
+    const auto sid = static_cast<const gchar *>(
+        g_object_get_data(object, "talk-sid"));
+    if (sid && *sid) {
+        const auto sidStr = QString::fromUtf8(sid);
+        const int st = int(state);
+        QMetaObject::invokeMethod(self, [self, sidStr, st]() {
+            if (self) self->onSubscriberIceStateChanged(sidStr, st);
+        }, Qt::QueuedConnection);
+    }
+}
+
+void TalkMediaEngine::onSubscriberIceStateChanged(const QString &sid, int state)
+{
+    // Only live subscriber sessions are watched: an empty _subscribers
+    // (destroyed pipeline) or the publisher session (never listed) makes
+    // this a no-op, so a queued callback cannot touch freed elements.
+    if (!_pipeline || !_subscribers.contains(sid)) return;
+    const bool dead = iceConnectionStateDead(
+        static_cast<GstWebRTCICEConnectionState>(state));
+    auto *watch = _subscriberWatch.value(sid, nullptr);
+    if (!dead) {
+        // Back to checking/connected before the grace period elapsed:
+        // keep the session.
+        if (watch) watch->stop();
+        return;
+    }
+    if (!watch) {
+        watch = new QTimer(this);
+        watch->setSingleShot(true);
+        connect(watch, &QTimer::timeout, this, [this, sid]() {
+            checkSubscriberDead(sid);
+        });
+        _subscriberWatch.insert(sid, watch);
+    }
+    watch->start(kSubscriberDeadWatchMs);
+}
+
+void TalkMediaEngine::checkSubscriberDead(const QString &sid)
+{
+    auto *wb = _subscribers.value(sid, nullptr);
+    if (!_pipeline || !wb) return;
+    // Re-read the live state at fire time: the session may have recovered
+    // during the grace period.
+    GstWebRTCICEConnectionState state = GST_WEBRTC_ICE_CONNECTION_STATE_NEW;
+    g_object_get(wb, "ice-connection-state", &state, nullptr);
+    if (!iceConnectionStateDead(state)) return;
+    removeSubscriber(sid);
+}
+
+void TalkMediaEngine::removeSubscriber(const QString &sid)
+{
+    auto *wb = _subscribers.value(sid, nullptr);
+    if (!_pipeline || !wb) return;
+    qCInfo(lcTalkMediaEngine) << "Removing dead subscriber session after ICE failure grace period";
+    if (auto *watch = _subscriberWatch.take(sid)) {
+        watch->stop();
+        watch->deleteLater();
+    }
+    const auto chain = _subscriberChain.take(wb);
+    _subscribers.remove(sid);
+    // Stop everything first (a NULL transition is synchronous and releases
+    // the audio sink device), then detach the pads and pull the elements
+    // out of the pipeline so the running media keeps flowing untouched.
+    gst_element_set_state(wb, GST_STATE_NULL);
+    for (auto *el : chain) {
+        gst_element_set_state(el, GST_STATE_NULL);
+    }
+    unlinkAllPads(wb);
+    for (auto *el : chain) {
+        unlinkAllPads(el);
+    }
+    gst_bin_remove(GST_BIN(_pipeline), wb);
+    for (auto *el : chain) {
+        gst_bin_remove(GST_BIN(_pipeline), el);
+    }
 }
 
 void TalkMediaEngine::onRemoteDescriptionSetCb(GstPromise *promise, gpointer user_data)
@@ -648,7 +914,9 @@ void TalkMediaEngine::onAnswerCreatedCb(GstPromise *promise, gpointer user_data)
     emit self->sendSignalingMessage(data);
 
     g_free(sdpText);
-    gst_webrtc_session_description_free(localDesc);
+    // localDesc is owned solely by localCtx: the set-local-description
+    // promise change func frees it. Freeing it here too was a double free
+    // (webrtcbin does not take ownership of the description).
     gst_webrtc_session_description_free(answer);
 
     if (wb == self->_webrtcbin) {
@@ -667,17 +935,34 @@ GstFlowReturn TalkMediaEngine::onVideoAppsinkCb(GstAppSink *appsink, gpointer us
     GstSample *sample = gst_app_sink_pull_sample(appsink);
     if (!sample) return GST_FLOW_OK;
 
+    // Parse the negotiated caps: width/height plus the real plane stride —
+    // a hardcoded width*3 stride breaks whenever row alignment pads the
+    // lines (L3).
     GstCaps *caps = gst_sample_get_caps(sample);
-    GstStructure *st = gst_caps_get_structure(caps, 0);
-    int w = 0, h = 0;
-    gst_structure_get_int(st, "width", &w);
-    gst_structure_get_int(st, "height", &h);
+    int w = 0, h = 0, stride = 0;
+    GstVideoInfo info;
+    if (caps && gst_video_info_from_caps(&info, caps)) {
+        w = GST_VIDEO_INFO_WIDTH(&info);
+        h = GST_VIDEO_INFO_HEIGHT(&info);
+        stride = GST_VIDEO_INFO_PLANE_STRIDE(&info, 0);
+    }
+    if (w <= 0 || h <= 0 || stride <= 0) {
+        // Fallback when the caps do not parse as a video info: raw width /
+        // height from the structure and the tightly packed RGB stride
+        // (GStreamer rounds raw-video row strides up to 4 bytes).
+        auto *st = caps ? gst_caps_get_structure(caps, 0) : nullptr;
+        if (st) {
+            gst_structure_get_int(st, "width", &w);
+            gst_structure_get_int(st, "height", &h);
+        }
+        stride = ((w * 3) + 3) & ~3;
+    }
 
     GstBuffer *buffer = gst_sample_get_buffer(sample);
     GstMapInfo map;
     if (gst_buffer_map(buffer, &map, GST_MAP_READ)) {
-        if (w > 0 && h > 0 && map.size >= gsize(w * h * 3)) {
-            QImage frame(map.data, w, h, w * 3, QImage::Format_RGB888);
+        if (w > 0 && h > 0 && stride > 0 && map.size >= gsize(stride * h)) {
+            QImage frame(map.data, w, h, stride, QImage::Format_RGB888);
             if (!frame.isNull()) {
                 QImage copy = frame.copy();
                 QPointer<TalkMediaEngine> selfPtr(self);

@@ -43,6 +43,10 @@ constexpr int RingChunkMs = 100;    // small write chunks to keep the UI thread 
 constexpr int RingHz = 425;
 constexpr int RingSampleRate = 48000;
 
+constexpr int RemoteGoneDebounceMs = 6000; //!< >= the 5 s participants poll interval
+constexpr int JoinWatchMs = 60 * 1000;     //!< nobody-joined watch for a stale join
+constexpr int ChimeDrainMs = 300;          //!< grace before the chime sink is freed
+
 constexpr double kTwoPi = 6.28318530717958647692;
 
 // Generates the next RingChunkMs slice of the endless ring pattern
@@ -151,6 +155,27 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
             // to in-call as soon as the participants fetch confirms it.
             if (!_callAlreadyRunning) {
                 setState(State::Ringing);
+            } else {
+                // The running call we meant to join may have ended before
+                // our join landed — our POST then created a fresh, empty
+                // call. Staying in Connecting would never resolve: fall
+                // through to the Ringing progression without the ring
+                // tone. Pickup detection works as usual, and a 60 s watch
+                // ends the attempt when nobody ever joins.
+                _suppressRingTone = true;
+                setState(State::Ringing);
+                QTimer::singleShot(JoinWatchMs, this, [this]() {
+                    if (_callLeft || _state == State::InCall
+                        || _state == State::Ended) return;
+                    if (!remoteInCallActorIds().isEmpty()) return;
+                    qCInfo(lcCallWindow) << "Nobody joined the created call within 60 s, ending";
+                    if (_api) {
+                        _api->leaveCall(_token);
+                        _callLeft = true;
+                    }
+                    setState(State::Ended,
+                             QStringLiteral("Niemand ist dem Anruf beigetreten"));
+                });
             }
         });
         connect(_api, &TalkOcsApi::participantsReceived, this,
@@ -173,6 +198,12 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
                     ++it;
                 }
             }
+            // REST is authoritative for actor ids: signaling updates are
+            // filtered against this set below, so a signaling key that
+            // diverges in casing/form cannot create phantom participants
+            // (a divergent self key would otherwise count as remote and
+            // premature-end a still-ringing call).
+            _restActorIds = freshActors;
             QStringList flagDump;
             for (const auto &p : participants) {
                 if (p.actorId.isEmpty()) continue;
@@ -205,6 +236,15 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
             // media runs, engine errors surface in the status line instead.
             if (_state == State::Connecting || _state == State::Ringing
                 || (_state == State::InCall && _roomSessionId.isEmpty())) {
+                // The call may already exist server-side (the join or the
+                // start POST confirmed): leave it like the everyone-left
+                // path does, otherwise the call strands with us as a silent
+                // participant and releaseRoomSession would wait forever for
+                // the callLeft that never comes.
+                if (!_callLeft) {
+                    _api->leaveCall(_token);
+                    _callLeft = true;
+                }
                 setState(State::Ended, error);
             }
         });
@@ -217,6 +257,16 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
             const auto before = remoteInCallActorIds();
             for (const auto &p : participants) {
                 if (p.actorId.isEmpty()) continue;
+                // Signaling keys are not authoritative: only accept keys
+                // the REST fetch also listed (until the first REST fetch
+                // arrives there is nothing to compare against). The
+                // case-insensitive self check below stays as a second
+                // layer for the no-REST-yet window.
+                if (!_restActorIds.isEmpty() && !_restActorIds.contains(p.actorId)) {
+                    qCInfo(lcCallWindow) << "Ignoring signaling participant not in REST set:"
+                                         << p.actorId;
+                    continue;
+                }
                 _inCallFlags.insert(p.actorId, p.inCall);
                 if (_names.value(p.actorId).isEmpty()) {
                     _names.insert(p.actorId, p.actorId);
@@ -481,7 +531,14 @@ void CallWindow::setState(State state, const QString &error)
             QStringLiteral("background: %1; border-radius: 5px;")
             .arg(theme->color(SouveraTheme::Color::Warning).name()));
         _stateLabel->setText(QStringLiteral("Klingelt\u2026"));
-        startRingTone();
+        // Ring tone unless suppressed: the stale-join path (joining an
+        // already-running call that died) waits here Ringing-like without
+        // a ringback.
+        if (_suppressRingTone) {
+            _suppressRingTone = false;
+        } else {
+            startRingTone();
+        }
         // The call was created — a remote participant may already be in
         // (accepting side): check flags right away instead of waiting for
         // the next poll.
@@ -529,7 +586,7 @@ void CallWindow::applyInCallState()
     int remoteCount = 0;
     for (auto it = _inCallFlags.cbegin(); it != _inCallFlags.cend(); ++it) {
         if (it.value() == 0) continue;
-        if (!_ownActorId.isEmpty() && it.key() == _ownActorId) continue;
+        if (isSelfActor(it.key())) continue;
         ++remoteCount;
     }
     _participantCount = remoteCount + 1;
@@ -575,7 +632,9 @@ void CallWindow::startRemoteGoneWatch()
                      QStringLiteral("Teilnehmer haben den Anruf beendet"));
         });
     }
-    _remoteGoneTimer->start(3000);
+    // 6 s — comfortably above the 5 s participants poll interval so one
+    // missed poll update cannot end a live call.
+    _remoteGoneTimer->start(RemoteGoneDebounceMs);
 }
 
 void CallWindow::refreshInCallStatusLine()
@@ -602,12 +661,18 @@ void CallWindow::refreshInCallStatusLine()
     _stateLabel->setText(text);
 }
 
+bool CallWindow::isSelfActor(const QString &actorId) const
+{
+    return !_ownActorId.isEmpty()
+        && actorId.compare(_ownActorId, Qt::CaseInsensitive) == 0;
+}
+
 QSet<QString> CallWindow::remoteInCallActorIds() const
 {
     QSet<QString> actors;
     for (auto it = _inCallFlags.cbegin(); it != _inCallFlags.cend(); ++it) {
         if (it.value() == 0) continue;
-        if (!_ownActorId.isEmpty() && it.key() == _ownActorId) continue;
+        if (isSelfActor(it.key())) continue;
         actors.insert(it.key());
     }
     return actors;
@@ -640,6 +705,7 @@ void CallWindow::playParticipantChime(bool joined)
     // A chime already playing is simply restarted: overlapping identical
     // cues would be more annoying than the tiny gap this can produce.
     stopChime();
+    const int generation = ++_chimeGeneration;
     QAudioFormat format;
     format.setSampleRate(ChimeSampleRate);
     format.setChannelCount(1);
@@ -656,17 +722,25 @@ void CallWindow::playParticipantChime(bool joined)
     }
     _chimeJoin = joined;
     _chimePhase = 0;
+    // Prime the sink with a couple of chunks before the timer starts:
+    // buffer headroom against UI-load clicks.
+    _chimeIo->write(makeChimeChunk(_chimeJoin, _chimePhase));
+    _chimeIo->write(makeChimeChunk(_chimeJoin, _chimePhase));
     _chimeTimer = new QTimer(this);
     _chimeTimer->setInterval(ChimeChunkMs);
     const int totalSamples = ChimeSampleRate * ChimeToneMs * 2 / 1000;
-    connect(_chimeTimer, &QTimer::timeout, this, [this, totalSamples]() {
+    connect(_chimeTimer, &QTimer::timeout, this, [this, totalSamples, generation]() {
         if (!_chimeIo) return;
         _chimeIo->write(makeChimeChunk(_chimeJoin, _chimePhase));
         if (_chimePhase >= totalSamples) {
             // Done writing: stop feeding and free the sink once the last
-            // chunk has drained instead of cutting it off mid-tone.
+            // chunk has drained instead of cutting it off mid-tone. The
+            // generation guard keeps a stale drain timer of a superseded
+            // chime from stopping a newer one.
             _chimeTimer->stop();
-            QTimer::singleShot(300, this, [this]() { stopChime(); });
+            QTimer::singleShot(ChimeDrainMs, this, [this, generation]() {
+                if (generation == _chimeGeneration) stopChime();
+            });
         }
     });
     _chimeTimer->start();
@@ -842,6 +916,11 @@ void CallWindow::startRingTone()
         return;
     }
     qCInfo(lcCallWindow) << "Ring tone playing on device:" << device.description();
+    // Prime the sink with a few chunks before the timer starts: under UI
+    // load a bare 100 ms feed underruns and clicks.
+    for (int i = 0; i < 3; ++i) {
+        _ringIo->write(makeRingChunk(_ringPhase));
+    }
     // Feed small chunks on a short timer so writes never block the UI thread.
     _ringTimer = new QTimer(this);
     _ringTimer->setInterval(RingChunkMs);
@@ -897,7 +976,12 @@ void CallWindow::releaseRoomSession()
     if (_api) {
         _api->leaveRoomSession(_token);
     }
-    if (_signaling) {
+    // Only release the shared signaling client when it is still holding
+    // THIS room: a second call that joined another room owns the client
+    // now, and a stale bye would close the websocket the new call depends
+    // on (the deferred callLeft of the old window can land after the new
+    // join).
+    if (_signaling && _signaling->currentRoomToken() == _token) {
         _signaling->leaveRoom();
     }
 }

@@ -41,6 +41,13 @@ public:
     void joinRoom(const QString &roomToken, const QString &roomSessionId);
     void leaveRoom();
 
+    /** The room token the client is holding (set by joinRoom, cleared by
+     *  leaveRoom). Call windows compare this against their own token
+     *  before releasing the room session: when the client has already
+     *  moved on to another room, a stale bye would close the websocket
+     *  the new call depends on. Empty when no room is held. */
+    QString currentRoomToken() const { return _roomToken; }
+
     /**
      * Sends a media signaling message (offer, answer, candidate, etc.)
      * broadcast to the current call.

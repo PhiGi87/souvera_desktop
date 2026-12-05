@@ -7,6 +7,8 @@
 
 #include "theme/SouveraTheme.h"
 
+#include <QHash>
+#include <QJsonDocument>
 #include <QRegularExpression>
 #include <QVariant>
 
@@ -15,8 +17,9 @@ namespace OCC {
 namespace {
 
 // Private-use markers that carry trusted replacement HTML (mention/file
-// chips) through the escape/markdown/linkify passes. Chat text never
-// contains private-use characters, so the passes cannot collide with them.
+// chips) through the escape/markdown/linkify passes. format() strips any
+// private-use characters from user text first, so the passes cannot collide
+// with these markers.
 const QChar kChipSentinelBegin = QChar(0xE000);
 const QChar kChipSentinelEnd = QChar(0xE001);
 // Second marker pair for inline-code segments, so a chip sentinel inside
@@ -37,6 +40,9 @@ const QRegularExpression kInlineCodeRe(QStringLiteral("`([^`]+)`"));
 const QRegularExpression kStrikeRe(QStringLiteral("~~(.+?)~~"));
 const QRegularExpression kBoldRe(QStringLiteral("\\*\\*(.+?)\\*\\*"));
 const QRegularExpression kItalicRe(QStringLiteral("(?<!\\*)\\*([^*]+?)\\*(?!\\*)"));
+// The sentinel alphabet must never survive in user text: pasted content
+// carrying private-use characters would collide with the markers below.
+const QRegularExpression kSentinelStripRe(QStringLiteral("[\uE000-\uE003]"));
 
 /**
  * @brief Replaces sentinel markers with their trusted replacement HTML.
@@ -99,11 +105,12 @@ QString linkify(const QString &escaped)
  * @brief Inline pass: code extraction, strike, bold, italic, linkify.
  *
  * Inline code is protected by sentinels first so its content never gets
- * re-marked-up or linkified; the segments re-enter after all other passes.
+ * re-marked-up or linkified. The segments are parked in @p codeSegments
+ * with their markers left in the returned text — the caller restores the
+ * segments only AFTER the chip pass, so chips never land inside code.
  */
-QString formatInline(const QString &escaped)
+QString formatInline(const QString &escaped, QStringList &codeSegments)
 {
-    QStringList codeSegments;
     QString work;
     qsizetype pos = 0;
     auto it = kInlineCodeRe.globalMatch(escaped);
@@ -121,8 +128,7 @@ QString formatInline(const QString &escaped)
     work.replace(kStrikeRe, QStringLiteral("<s>\\1</s>"));
     work.replace(kBoldRe, QStringLiteral("<b>\\1</b>"));
     work.replace(kItalicRe, QStringLiteral("<i>\\1</i>"));
-    work = linkify(work);
-    return restoreSentinels(work, kCodeSentinelRe, codeSegments);
+    return linkify(work);
 }
 
 /**
@@ -130,8 +136,12 @@ QString formatInline(const QString &escaped)
  *        bullet lists are detected line by line; everything else goes
  *        through the inline pass. Consecutive plain lines are joined with
  *        @c <br/>; block elements break lines on their own.
+ *
+ * Fenced code blocks park their whole @c <pre> element in @p codeSegments
+ * (same mechanism as inline code), so the chip restoration that runs
+ * before the segments re-enter cannot inject a chip into code content.
  */
-QString formatBody(const QString &escaped)
+QString formatBody(const QString &escaped, QStringList &codeSegments)
 {
     const auto lines = escaped.split(QLatin1Char('\n'));
     QString out;
@@ -153,9 +163,10 @@ QString formatBody(const QString &escaped)
                 ++i;
             }
             if (i < lines.size()) ++i; // consume the closing fence
-            out += QStringLiteral(
+            codeSegments.append(QStringLiteral(
                 "<pre style=\"background-color: rgba(128,128,128,60); "
-                "border-radius: 6px; font-family: monospace;\">%1</pre>").arg(content);
+                "border-radius: 6px; font-family: monospace;\">%1</pre>").arg(content));
+            out += kCodeSentinelBegin + QString::number(codeSegments.size() - 1) + kCodeSentinelEnd;
             lastWasPlain = false;
             continue;
         }
@@ -177,7 +188,7 @@ QString formatBody(const QString &escaped)
             out += QStringLiteral(
                 "<blockquote style=\"background-color: rgba(128,128,128,60); "
                 "border-radius: 4px; margin-left: 6px;\">%1</blockquote>")
-                .arg(formatInline(content));
+                .arg(formatInline(content, codeSegments));
             lastWasPlain = false;
             continue;
         }
@@ -188,7 +199,7 @@ QString formatBody(const QString &escaped)
             while (i < lines.size()
                    && (lines.at(i).startsWith(QStringLiteral("- "))
                        || lines.at(i).startsWith(QStringLiteral("* ")))) {
-                items += QStringLiteral("<li>%1</li>").arg(formatInline(lines.at(i).mid(2)));
+                items += QStringLiteral("<li>%1</li>").arg(formatInline(lines.at(i).mid(2), codeSegments));
                 ++i;
             }
             out += QStringLiteral("<ul>%1</ul>").arg(items);
@@ -198,25 +209,56 @@ QString formatBody(const QString &escaped)
 
         // Plain line — joined with <br/> so multi-line text keeps its breaks.
         if (lastWasPlain && !out.isEmpty()) out += QStringLiteral("<br/>");
-        out += formatInline(line);
+        out += formatInline(line, codeSegments);
         lastWasPlain = true;
         ++i;
     }
     return out;
 }
 
+// --- formatCached() cache state ---------------------------------------------
+
+struct CachedFormat
+{
+    quint64 fingerprint = 0; //!< input identity of the cached entry
+    QString html;            //!< formatted output for that input
+};
+
+/** Process-wide cache; TalkPanel clears it on room/account/theme changes. */
+QHash<qint64, CachedFormat> s_formatCache;
+constexpr int kFormatCacheLimit = 2048; //!< hard cap — clear instead of growing unbounded
+
+/** Identity of a format() input: an edited message or a bubble ownership
+ *  change alters it, so a cache hit never serves stale content. */
+quint64 formatFingerprint(const QString &text, const QJsonObject &messageParameters, bool isOwn)
+{
+    auto fp = qHash(text);
+    if (!messageParameters.isEmpty()) {
+        fp ^= qHash(QJsonDocument(messageParameters).toJson(QJsonDocument::Compact));
+    }
+    if (isOwn) {
+        fp ^= 0x9E3779B97F4A7C15ULL;
+    }
+    return fp;
+}
+
 } // namespace
 
-QString TalkMessageFormatter::format(const QString &text, const QJsonObject &messageParameters)
+QString TalkMessageFormatter::format(const QString &text, const QJsonObject &messageParameters, bool isOwn)
 {
-    const auto accent = SouveraTheme::instance()->color(SouveraTheme::Color::Accent).name();
+    // Pasted user text must never carry the internal marker alphabet.
+    const auto clean = QString(text).remove(kSentinelStripRe);
+
+    const auto chipColor = SouveraTheme::instance()
+        ->color(isOwn ? SouveraTheme::Color::OnAccent : SouveraTheme::Color::Accent).name();
 
     // Step 1: pull {mention-*} / {file} placeholders out and remember their
     // trusted replacement chips. Unmatched placeholders stay literal text.
     QStringList chipHtml;
+    QStringList chipPlaceholder; //!< literal "{key}" for chips inside code segments
     QString work;
     qsizetype pos = 0;
-    auto it = kPlaceholderRe.globalMatch(text);
+    auto it = kPlaceholderRe.globalMatch(clean);
     while (it.hasNext()) {
         const auto m = it.next();
         const auto key = m.captured(1);
@@ -235,30 +277,60 @@ QString TalkMessageFormatter::format(const QString &text, const QJsonObject &mes
                     ? QString() : QStringLiteral("@");
                 html = QStringLiteral(
                     "<span style=\"font-weight:600; color:%1;\">%2%3</span>")
-                    .arg(accent, prefix, name.toHtmlEscaped());
+                    .arg(chipColor, prefix, name.toHtmlEscaped());
             } else if (key == QLatin1String("file")) {
                 if (name.isEmpty()) name = QStringLiteral("Anhang");
                 html = QStringLiteral(
                     "<span style=\"color:%1;\">\U0001F4CE %2</span>")
-                    .arg(accent, name.toHtmlEscaped());
+                    .arg(chipColor, name.toHtmlEscaped());
             }
         }
         if (!html.isEmpty()) {
-            work += text.mid(pos, m.capturedStart() - pos);
+            work += clean.mid(pos, m.capturedStart() - pos);
             work += kChipSentinelBegin + QString::number(chipHtml.size()) + kChipSentinelEnd;
             chipHtml.append(html);
+            chipPlaceholder.append(QLatin1Char('{') + key + QLatin1Char('}'));
             pos = m.capturedEnd();
         }
     }
-    work += text.mid(pos);
+    work += clean.mid(pos);
 
     // Step 2: escape everything that came from the user. From here on no
     // pass can turn message content into markup.
     const auto escaped = work.toHtmlEscaped();
 
     // Step 3 (markdown on the escaped text) and step 4 (linkify, inside the
-    // inline pass), then the trusted chips re-enter.
-    return restoreSentinels(formatBody(escaped), kChipSentinelRe, chipHtml);
+    // inline pass). The code segments stay parked while the trusted chips
+    // re-enter ONLY outside code — inside code a chip degrades to its
+    // literal placeholder text — and re-enter last.
+    QStringList codeSegments;
+    auto body = formatBody(escaped, codeSegments);
+    for (auto &segment : codeSegments) {
+        segment = restoreSentinels(segment, kChipSentinelRe, chipPlaceholder);
+    }
+    body = restoreSentinels(body, kChipSentinelRe, chipHtml);
+    return restoreSentinels(body, kCodeSentinelRe, codeSegments);
+}
+
+QString TalkMessageFormatter::formatCached(qint64 messageId, const QString &text,
+                                           const QJsonObject &messageParameters, bool isOwn)
+{
+    const auto fingerprint = formatFingerprint(text, messageParameters, isOwn);
+    const auto it = s_formatCache.constFind(messageId);
+    if (it != s_formatCache.constEnd() && it->fingerprint == fingerprint) {
+        return it->html;
+    }
+    auto html = format(text, messageParameters, isOwn);
+    if (s_formatCache.size() >= kFormatCacheLimit) {
+        s_formatCache.clear();
+    }
+    s_formatCache.insert(messageId, {fingerprint, html});
+    return html;
+}
+
+void TalkMessageFormatter::clearCache()
+{
+    s_formatCache.clear();
 }
 
 } // namespace OCC

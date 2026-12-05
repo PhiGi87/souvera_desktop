@@ -39,6 +39,21 @@ void TalkSignalingClient::joinRoom(const QString &roomToken, const QString &room
     _roomToken = roomToken;
     _roomSessionId = roomSessionId;
     _joinedRoom = false;
+    // Re-join from any prior state — fresh client, socket closed by a
+    // previous leaveRoom, or a socket still open for another room: a live
+    // connection is closed so the full open → welcome → hello → room-join
+    // chain re-runs with fresh auth params (hello v1 tickets are one-time,
+    // so a second hello cannot reuse the old ones).
+    if (_socket && _socket->state() != QAbstractSocket::UnconnectedState) {
+        // Suppress the close-triggered reconnect: fetchSettings() below
+        // reconnects immediately for the new room, and a scheduled
+        // reconnect would race it with a duplicate open.
+        QObject::disconnect(_socket, &QWebSocket::disconnected, this,
+                            &TalkSignalingClient::scheduleReconnect);
+        _socket->close();
+        QObject::connect(_socket, &QWebSocket::disconnected, this,
+                         &TalkSignalingClient::scheduleReconnect);
+    }
     fetchSettings();
 }
 

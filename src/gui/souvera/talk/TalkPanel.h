@@ -14,6 +14,7 @@
 #include <QLabel>
 #include <QMetaObject>
 #include <QPointer>
+#include <QSet>
 #include <QSplitter>
 #include <QListView>
 #include <QScrollArea>
@@ -58,6 +59,7 @@ signals:
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private:
     void setupUi();
@@ -84,12 +86,15 @@ private:
     void pollMessages();
     void pollConversations();
     void armLongPoll();
-    void onLongPollCompleted(const QString &token);
-    void onLongPollFailed(const QString &token);
+    void onLongPollCompleted(const QString &token, qint64 generation);
+    void onLongPollFailed(const QString &token, qint64 generation);
     void onConversationsReceived(const QJsonArray &conversations);
-    void onMessagesReceived(const QJsonArray &messages, const QString &token);
+    void onMessagesReceived(const QJsonArray &messages, const QString &token, bool isLongPollDelta);
     void rebuildChatArea(const QJsonArray &messages);
     void setApiStatus(const QString &message, bool isError = false);
+    /** Marks the open room read up to the newest rendered message while
+     *  the panel is visible (throttled per room by the newest marked id). */
+    void markRoomReadIfVisible();
 
     QSplitter *_splitter = nullptr;
     QListView *_conversationList = nullptr;
@@ -127,7 +132,20 @@ private:
     bool _longPollInFlight = false;
     int _longPollBackoffMs = 0;   //!< 0 = healthy; grows 2s→5s→10s on failures
     QString _longPollToken;       //!< room the in-flight/armed chain is for
+    /** Bumped on account switches and shutdown. A long-poll completion for
+     *  an older generation is stale and ignored, so it cannot free the
+     *  CURRENT chain's slot (which would arm a second concurrent chain). */
+    qint64 _longPollGeneration = 0;
     QJsonArray _renderedMessages; //!< chat content currently rendered (ascending ids)
+
+    // Optimistic-delete and read-marker state.
+    /** Message ids hidden from every merge and full-page replace until the
+     *  delete is confirmed (a plain page no longer listing the id) or
+     *  rejected (messageDeleteFailed re-renders it). Cleared with the room
+     *  session, so an in-flight refetch cannot resurrect the bubble. */
+    QSet<qint64> _pendingDeletedIds;
+    /** Newest message id already marked read, per room token (throttle). */
+    QHash<QString, qint64> _lastMarkReadByToken;
 
     // Background conversation poll state.
     QHash<QString, int> _lastUnreadByToken;    //!< unreadMessages of the previous poll

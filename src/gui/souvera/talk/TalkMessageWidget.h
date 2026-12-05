@@ -38,6 +38,9 @@ protected:
 
 private:
     void applyBubbleStyle();
+    /** Re-applies the theme-derived styles of the reply quote and the
+     *  attachment card name (both widgets are created on demand). */
+    void applyThemeDependentStyles();
     void showContextMenu(const QPoint &globalPos);
 
     bool _isOwn = false;
@@ -50,6 +53,8 @@ private:
     QLabel *_textLabel = nullptr;
     QWidget *_bubble = nullptr;
     QWidget *_attachmentCard = nullptr;
+    QLabel *_quoteLabel = nullptr;          //!< reply quote above the text
+    QLabel *_attachmentNameLabel = nullptr; //!< file name inside the card
 
     void setMessageText(const QString &text, const QJsonObject &messageParameters);
     void renderAttachment(const QJsonObject &fileParam);

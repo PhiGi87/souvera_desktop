@@ -11,12 +11,16 @@
 #ifdef HAVE_GSTREAMER
 
 #include <QObject>
+#include <QHash>
 #include <QJsonObject>
 #include <QPointer>
 #include <QString>
+#include <QVector>
 
 #include <gst/gst.h>
 #include <gst/app/app.h>
+
+class QTimer;
 
 namespace OCC {
 
@@ -68,6 +72,16 @@ private:
     void handleSignalingMessage(const QJsonObject &data);
     void handleOffer(GstElement *webrtcbin, const QString &sdp);
     void startSubscriberSession(const QString &sid, const QString &sdp);
+    /** Arms (or disarms) the dead-session grace watch for a subscriber
+     *  session after its ICE connection state changed; runs in the Qt
+     *  main thread. */
+    void onSubscriberIceStateChanged(const QString &sid, int state);
+    /** Fires after the grace period: removes the subscriber session when
+     *  its ICE connection is still failed/disconnected/closed. */
+    void checkSubscriberDead(const QString &sid);
+    /** Stops, unlinks and removes one subscriber webrtcbin together with
+     *  its decode chain from the pipeline (departed participant teardown). */
+    void removeSubscriber(const QString &sid);
 
     static gboolean onBusMessageCb(GstBus *bus, GstMessage *msg, gpointer user_data);
     static void onNegotiationNeededCb(GstElement *webrtcbin, gpointer user_data);
@@ -119,6 +133,13 @@ private:
     bool _cameraEnabled = true; //!< camera send gate, applied to the video valve
     bool _awaitingPublisherOffer = false; // requestoffer sent, publisher offer pending
     QHash<QString, GstElement *> _subscribers; // remote sid -> recvonly webrtcbin
+    /** Per-subscriber dead-session grace timers (M1): a subscriber whose
+     *  ICE connection stays failed/disconnected/closed is torn down. */
+    QHash<QString, QTimer *> _subscriberWatch;
+    /** Decode chain elements (depay/dec/conv/sink) built per subscriber
+     *  webrtcbin in pad-added, so a dead session's branch can be removed
+     *  individually. The elements are owned by the pipeline bin. */
+    QHash<GstElement *, QVector<GstElement *>> _subscriberChain;
     gulong _negotiationHandlerId = 0;
     gulong _iceCandidateHandlerId = 0;
     guint _busWatchId = 0;

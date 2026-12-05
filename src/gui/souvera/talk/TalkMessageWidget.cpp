@@ -48,6 +48,8 @@ TalkMessageWidget::TalkMessageWidget(bool isOwn, QWidget *parent)
     headerLayout->addWidget(_avatarLabel);
 
     _nameLabel = new QLabel(_bubble);
+    // Actor display names are remote data — plain text only.
+    _nameLabel->setTextFormat(Qt::PlainText);
     headerLayout->addWidget(_nameLabel);
 
     headerLayout->addStretch();
@@ -80,6 +82,10 @@ TalkMessageWidget::TalkMessageWidget(bool isOwn, QWidget *parent)
 
     connect(SouveraTheme::instance(), &SouveraTheme::themeChanged, this, [this]() {
         applyBubbleStyle();
+        // The quote and the attachment card are created on demand; their
+        // theme-derived styles re-apply here so a theme switch keeps the
+        // whole bubble consistent.
+        applyThemeDependentStyles();
     });
 }
 
@@ -149,19 +155,27 @@ void TalkMessageWidget::setMessage(const QJsonObject &msg)
     }
     _plainText = plainText.trimmed();
 
+    const auto fileParam = messageParameters.value(QStringLiteral("file")).toObject();
+
+    // When an attachment card renders below, the {file} chip would show the
+    // same file twice — strip the placeholder from the rendered text.
+    auto effectiveText = messageText;
+    if (!fileParam.isEmpty()) {
+        effectiveText.remove(QStringLiteral("{file}"));
+    }
+
     if (msg.value(QStringLiteral("messageType")).toString() == QLatin1String("system")) {
         // System messages keep their plain substitution path (no mention
         // chips); the formatter only escapes, marks up and linkifies.
         setMessageText(plainText, QJsonObject());
     } else {
-        setMessageText(messageText, messageParameters);
+        setMessageText(effectiveText, messageParameters);
     }
 
-    const auto fileParam = messageParameters.value(QStringLiteral("file")).toObject();
     if (!fileParam.isEmpty()) {
         if (messageText.trimmed() == QLatin1String("{file}")) {
-            // The attachment card below carries the file already — showing
-            // the {file} chip would duplicate it.
+            // The attachment card below carries the file already — an
+            // otherwise empty message renders as the card only.
             _textLabel->setVisible(false);
             _plainText = fileParam.value(QStringLiteral("name")).toString();
         }
@@ -196,20 +210,17 @@ void TalkMessageWidget::setReplyContext(const QString &author, const QString &sn
     auto *bubbleLayout = qobject_cast<QVBoxLayout *>(_bubble->layout());
     if (!bubbleLayout || !_textLabel) return;
 
-    auto *quote = new QLabel(_bubble);
-    quote->setWordWrap(true);
-    quote->setTextFormat(Qt::RichText);
-    quote->setText(QStringLiteral("<b>%1</b><br/>%2")
+    delete _quoteLabel;
+    _quoteLabel = new QLabel(_bubble);
+    _quoteLabel->setWordWrap(true);
+    _quoteLabel->setTextFormat(Qt::RichText);
+    _quoteLabel->setText(QStringLiteral("<b>%1</b><br/>%2")
         .arg(author.isEmpty() ? QStringLiteral("?") : author.toHtmlEscaped(),
              snippet.toHtmlEscaped()));
-    quote->setStyleSheet(QStringLiteral(
-        "color: %1; font-size: 11px; border-left: 2px solid %2; "
-        "padding-left: 6px;")
-        .arg(SouveraTheme::instance()->color(SouveraTheme::Color::TextMuted).name(),
-             SouveraTheme::instance()->color(SouveraTheme::Color::Accent).name()));
+    applyThemeDependentStyles();
 
     // Above the message text, below the header line.
-    bubbleLayout->insertWidget(bubbleLayout->indexOf(_textLabel), quote);
+    bubbleLayout->insertWidget(bubbleLayout->indexOf(_textLabel), _quoteLabel);
 }
 
 void TalkMessageWidget::setMessageText(const QString &text, const QJsonObject &messageParameters)
@@ -217,8 +228,10 @@ void TalkMessageWidget::setMessageText(const QString &text, const QJsonObject &m
     _textLabel->setVisible(true);
     // TalkMessageFormatter escapes all message content BEFORE any markup is
     // introduced, then applies mention chips, markdown and linkification.
+    // Results are cached per message id (cleared by TalkPanel on room and
+    // theme changes) so chat rebuilds skip the pipeline for old bubbles.
     _textLabel->setTextFormat(Qt::RichText);
-    _textLabel->setText(TalkMessageFormatter::format(text, messageParameters));
+    _textLabel->setText(TalkMessageFormatter::formatCached(_messageId, text, messageParameters, _isOwn));
     _textLabel->setOpenExternalLinks(true);
     _textLabel->setTextInteractionFlags(Qt::TextBrowserInteraction
                                         | Qt::TextSelectableByKeyboard);
@@ -266,9 +279,10 @@ void TalkMessageWidget::renderAttachment(const QJsonObject &fileParam)
 
     auto *nameLabel = new QLabel(name + sizeText, _attachmentCard);
     nameLabel->setWordWrap(true);
-    nameLabel->setStyleSheet(QStringLiteral(
-        "font-size: 13px; color: %1;")
-        .arg(SouveraTheme::instance()->color(SouveraTheme::Color::TextPrimary).name()));
+    // File names are remote data — plain text only.
+    nameLabel->setTextFormat(Qt::PlainText);
+    _attachmentNameLabel = nameLabel;
+    applyThemeDependentStyles();
     cardLayout->addWidget(nameLabel, 1);
 
     auto *openBtn = new QPushButton(QStringLiteral("\u00D6ffnen"), _attachmentCard);
@@ -286,10 +300,26 @@ void TalkMessageWidget::renderAttachment(const QJsonObject &fileParam)
     bubbleLayout->addWidget(_attachmentCard);
 }
 
+void TalkMessageWidget::applyThemeDependentStyles()
+{
+    const auto *theme = SouveraTheme::instance();
+    if (_quoteLabel) {
+        _quoteLabel->setStyleSheet(QStringLiteral(
+            "color: %1; font-size: 11px; border-left: 2px solid %2; "
+            "padding-left: 6px;")
+            .arg(theme->color(SouveraTheme::Color::TextMuted).name(),
+                 theme->color(SouveraTheme::Color::Accent).name()));
+    }
+    if (_attachmentNameLabel) {
+        _attachmentNameLabel->setStyleSheet(QStringLiteral(
+            "font-size: 13px; color: %1;")
+            .arg(theme->color(SouveraTheme::Color::TextPrimary).name()));
+    }
+}
+
 void TalkMessageWidget::applyBubbleStyle()
 {
     const auto *theme = SouveraTheme::instance();
-
     if (_isOwn) {
         _bubble->setStyleSheet(QStringLiteral(
             "background-color: %1; border-radius: 12px;")

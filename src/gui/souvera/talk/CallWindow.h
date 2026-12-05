@@ -82,6 +82,9 @@ private:
     /** Actor ids of remote participants currently flagged in-call (self
      *  excluded). */
     QSet<QString> remoteInCallActorIds() const;
+    /** Case-insensitive self check: signaling actor keys can diverge in
+     *  casing/form from the REST actor id. */
+    bool isSelfActor(const QString &actorId) const;
     /** Plays the join/leave chime when the remote in-call set changed
      *  between two participant updates; a no-op outside the in-call state. */
     void notifyInCallFlagChanges(const QSet<QString> &before);
@@ -119,6 +122,10 @@ private:
     MediaState _mediaState = MediaState::None;
     QHash<QString, QString> _names;    // actorId -> display name (REST)
     QHash<QString, int> _inCallFlags;  // actorId -> inCall bitmask (REST/signaling)
+    /** Authoritative actor-id set from the REST participant fetches:
+     *  signaling updates for keys outside this set are ignored, so a
+     *  divergent signaling self key cannot count as remote. */
+    QSet<QString> _restActorIds;
     QList<QPair<QString, bool>> _tiles; // ordered (name, inCall) snapshot
 
     QLabel *_titleLabel = nullptr;
@@ -146,7 +153,9 @@ private:
     QIODevice *_chimeIo = nullptr;
     QTimer *_chimeTimer = nullptr;
     qint64 _chimePhase = 0;
+    int _chimeGeneration = 0; //!< increments per chime; drain timers check currency
     bool _chimeJoin = false;
+    bool _suppressRingTone = false; //!< next Ringing transition skips the ring tone
     bool _mediaRestartAttempted = false; //!< one engine restart after a mid-call error
     bool _sawRemoteInCall = false;       //!< at least one remote was in-call with us
     QTimer *_remoteGoneTimer = nullptr;  //!< debounced "every remote left" watch
