@@ -58,6 +58,15 @@ QByteArray makeIncomingRingChunk(qint64 &phase)
 
 } // namespace
 
+bool IncomingCallDialog::_lastAcceptWasMuted = false;
+
+bool IncomingCallDialog::takeLastAcceptWasMuted()
+{
+    const auto muted = _lastAcceptWasMuted;
+    _lastAcceptWasMuted = false;
+    return muted;
+}
+
 IncomingCallDialog::IncomingCallDialog(const QString &roomToken, const QString &callerName,
                                        QWidget *parent)
     : QDialog(parent, Qt::Window | Qt::WindowStaysOnTopHint)
@@ -102,13 +111,29 @@ IncomingCallDialog::IncomingCallDialog(const QString &roomToken, const QString &
     buttons->addWidget(_declineButton);
     buttons->addStretch();
 
+    _acceptMutedButton = new QPushButton(this);
+    _acceptMutedButton->setObjectName(QStringLiteral("IncomingAcceptButton"));
+    _acceptMutedButton->setFixedSize(52, 52);
+    _acceptMutedButton->setIcon(SouveraTheme::instance()->icon(QStringLiteral("mic-off"), SouveraTheme::Color::TextPrimary));
+    _acceptMutedButton->setIconSize(QSize(24, 24));
+    _acceptMutedButton->setToolTip(QStringLiteral("Stumm annehmen (Mikrofon aus)"));
+    _acceptMutedButton->setAccessibleName(QStringLiteral("Stumm annehmen"));
+    connect(_acceptMutedButton, &QPushButton::clicked, this, [this]() {
+        _lastAcceptWasMuted = true;
+        emit accepted(_roomToken);
+        accept();
+    });
+    buttons->addWidget(_acceptMutedButton);
+
     _acceptButton = new QPushButton(this);
     _acceptButton->setObjectName(QStringLiteral("IncomingAcceptButton"));
     _acceptButton->setFixedSize(64, 64);
     _acceptButton->setIcon(SouveraTheme::instance()->icon(QStringLiteral("phone-incoming"), SouveraTheme::Color::TextPrimary));
     _acceptButton->setIconSize(QSize(28, 28));
     _acceptButton->setToolTip(QStringLiteral("Annehmen"));
+    _acceptButton->setAccessibleName(QStringLiteral("Annehmen"));
     connect(_acceptButton, &QPushButton::clicked, this, [this]() {
+        _lastAcceptWasMuted = false;
         emit accepted(_roomToken);
         accept();
     });

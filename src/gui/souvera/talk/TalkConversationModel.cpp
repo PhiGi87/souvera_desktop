@@ -69,6 +69,9 @@ QVariant TalkConversationModel::data(const QModelIndex &index, int role) const
         if (name.isEmpty()) name = QStringLiteral("#");
         return name.left(1).toUpper();
     }
+    case HasCallRole:
+    case CallActiveRole:
+        return conv.value(QStringLiteral("hasCall")).toBool(false);
     default:
         return {};
     }
@@ -87,6 +90,8 @@ QHash<int, QByteArray> TalkConversationModel::roleNames() const
         { HasUnreadMentionRole, "hasUnreadMention" },
         { IsGroupRole, "isGroup" },
         { AvatarInitialRole, "avatarInitial" },
+        { HasCallRole, "hasCall" },
+        { CallActiveRole, "callActive" },
     };
 }
 
@@ -132,6 +137,17 @@ bool TalkConversationModel::recordingConsentRequired(const QString &token) const
             // RecordingService::CONSENT_REQUIRED_NO is 0; anything else
             // (required/optional per room) needs explicit user consent.
             return obj.value(QStringLiteral("recordingConsent")).toInt() != 0;
+        }
+    }
+    return false;
+}
+
+bool TalkConversationModel::hasCall(const QString &token) const
+{
+    for (const auto &v : _conversations) {
+        const auto obj = v.toObject();
+        if (obj.value(QStringLiteral("token")).toString() == token) {
+            return obj.value(QStringLiteral("hasCall")).toBool(false);
         }
     }
     return false;

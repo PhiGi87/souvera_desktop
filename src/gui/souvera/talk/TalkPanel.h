@@ -36,7 +36,9 @@ public:
     ~TalkPanel() override = default;
 
     void setAccountState(AccountState *state);
-    void joinCallForRoom(const QString &roomToken);
+    /** Joins the given room and starts/enters its call. @p muted starts the
+     *  call with the microphone muted (pre-join toggle, web parity). */
+    void joinCallForRoom(const QString &roomToken, bool muted = false);
     /** Stops polling (chat, conversations) and drops chat state — used
      *  during app shutdown. */
     void stopBackgroundWork();
@@ -56,7 +58,13 @@ private:
     void setupUi();
     void onConversationSelected();
     void sendMessage();
-    void startCall();
+    /** Starts (or joins) the selected room's call. @p muted joins with the
+     *  microphone muted; the call window applies the mute locally — the
+     *  server protocol has no muted flag. */
+    void startCall(bool muted = false);
+    /** Switches the call button between "Anrufen" and "Beitreten" based on
+     *  whether the selected room currently has a running call. */
+    void updateCallButtonText();
     void pollMessages();
     void pollConversations();
     void armLongPoll();
@@ -76,6 +84,7 @@ private:
     QTextEdit *_messageInput = nullptr;
     QPushButton *_sendBtn = nullptr;
     QPushButton *_callBtn = nullptr;
+    QPushButton *_callMuteBtn = nullptr; //!< joins muted (pre-join mic toggle)
     QTimer *_pollTimer = nullptr;
     QTimer *_longPollBackoffTimer = nullptr; //!< re-arms the chain after a failure
     QTimer *_convPollTimer = nullptr;        //!< 30s background conversation poll

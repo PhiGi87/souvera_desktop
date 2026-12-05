@@ -27,6 +27,8 @@ public:
         HasUnreadMentionRole,
         IsGroupRole,
         AvatarInitialRole,
+        HasCallRole,
+        CallActiveRole, //!< alias of HasCallRole
     };
 
     explicit TalkConversationModel(QObject *parent = nullptr);
@@ -40,6 +42,10 @@ public:
 
     /** True when joining this room's call requires recording consent. */
     [[nodiscard]] bool recordingConsentRequired(const QString &token) const;
+
+    /** True while a call is running in the given room (server "hasCall").
+     *  Unknown/empty tokens report false. */
+    [[nodiscard]] bool hasCall(const QString &token) const;
 
 private:
     QJsonArray _conversations;

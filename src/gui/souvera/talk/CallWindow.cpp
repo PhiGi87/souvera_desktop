@@ -72,13 +72,14 @@ QByteArray makeRingChunk(qint64 &phase)
 CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
                        const QString &token, const QString &displayName,
                        const QUrl &roomUrl, const QString &ownActorId,
-                       QWidget *parent)
+                       bool callAlreadyRunning, QWidget *parent)
     : QWidget(parent, Qt::Window)
     , _api(api)
     , _signaling(signaling)
     , _token(token)
     , _ownActorId(ownActorId)
     , _roomUrl(roomUrl)
+    , _callAlreadyRunning(callAlreadyRunning)
 {
     setWindowTitle(QStringLiteral("Anruf \u2014 %1").arg(displayName));
     setAttribute(Qt::WA_DeleteOnClose);
@@ -91,10 +92,14 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
     if (_api) {
         connect(_api, &TalkOcsApi::callStarted, this, [this](const QString &startedToken) {
             if (startedToken != _token) return;
-            // The call object now exists: the far end is ringing. Ring until
+            // A freshly created call: the far end is ringing. Ring until
             // someone actually picks up (remote inCall flag), not just until
-            // the call is created.
-            setState(State::Ringing);
+            // the call is created. When joining an already-running call
+            // there is no ringback — the pickup detection below moves us
+            // to in-call as soon as the participants fetch confirms it.
+            if (!_callAlreadyRunning) {
+                setState(State::Ringing);
+            }
         });
         connect(_api, &TalkOcsApi::participantsReceived, this,
                 [this](const QString &token, const QVector<TalkParticipant> &participants) {
@@ -125,7 +130,12 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
             releaseRoomSession();
         });
         connect(_api, &TalkOcsApi::apiError, this, [this](const QString &error) {
-            if (_state == State::Connecting || _state == State::Ringing) {
+            // A hard failure before the call is really established ends the
+            // attempt. In-call without a room session id means the REST join
+            // never confirmed (joining a running call) — end it too; once
+            // media runs, engine errors surface in the status line instead.
+            if (_state == State::Connecting || _state == State::Ringing
+                || (_state == State::InCall && _roomSessionId.isEmpty())) {
                 setState(State::Ended, error);
             }
         });
@@ -155,6 +165,26 @@ CallWindow::~CallWindow()
     // Direct destruction (logout, account switch) bypasses closeEvent;
     // release the call and media here so the server state stays clean.
     leaveCallAndCleanup();
+}
+
+void CallWindow::setRoomSessionId(const QString &sessionId)
+{
+    _roomSessionId = sessionId;
+#ifdef HAVE_GSTREAMER
+    // The engine may already be waiting in-call for the session id (joining
+    // a running call can reach the in-call state before the REST join
+    // response arrives).
+    maybeStartMediaEngine();
+#endif
+}
+
+void CallWindow::setMicrophoneInitiallyMuted(bool muted)
+{
+    if (!muted || !_micButton) return;
+    // The checked state is the single source of truth: the toggle handler
+    // updates the icon, and the media engine receives the mute when it is
+    // created (setMicrophoneEnabled after start()).
+    _micButton->setChecked(true);
 }
 
 void CallWindow::buildUi(const QString &displayName)
@@ -255,16 +285,17 @@ void CallWindow::buildUi(const QString &displayName)
     _micButton->setIconSize(QSize(24, 24));
     _micButton->setToolTip(QStringLiteral("Mikrofon"));
     _micButton->setCheckable(true);
-#ifdef HAVE_GSTREAMER
     connect(_micButton, &QPushButton::toggled, this, [this](bool checked) {
+        // Icon reflects the muted state even without a media engine.
+        _micButton->setIcon(SouveraTheme::instance()->icon(
+            checked ? QStringLiteral("mic-off") : QStringLiteral("mic"),
+            SouveraTheme::Color::TextPrimary));
+#ifdef HAVE_GSTREAMER
         if (_mediaEngine) {
             _mediaEngine->setMicrophoneEnabled(!checked);
-            _micButton->setIcon(SouveraTheme::instance()->icon(
-                checked ? QStringLiteral("mic-off") : QStringLiteral("mic"),
-                SouveraTheme::Color::TextPrimary));
         }
-    });
 #endif
+    });
     footerLayout->addWidget(_micButton);
     footerLayout->addStretch();
 
@@ -285,6 +316,10 @@ void CallWindow::buildUi(const QString &displayName)
     footerLayout->addWidget(_hangupButton);
     footerLayout->addStretch();
 
+#ifndef HAVE_GSTREAMER
+    // Browser hand-off button: only relevant without a native media engine —
+    // with the engine present there is nothing to hand off (and opening the
+    // web client would leave the native call dangling).
     _mediaButton = new QPushButton(footer);
     _mediaButton->setObjectName(QStringLiteral("CallToggleButton"));
     _mediaButton->setFixedSize(56, 56);
@@ -295,6 +330,7 @@ void CallWindow::buildUi(const QString &displayName)
         QDesktopServices::openUrl(_roomUrl);
     });
     footerLayout->addWidget(_mediaButton);
+#endif
     layout->addWidget(footer);
 
     // -- Timers --
@@ -360,29 +396,15 @@ void CallWindow::setState(State state, const QString &error)
         _stateDot->setStyleSheet(
             QStringLiteral("background: %1; border-radius: 5px;")
             .arg(theme->color(SouveraTheme::Color::Success).name()));
-        _stateLabel->setText(QStringLiteral("Verbunden"));
 #ifdef HAVE_GSTREAMER
-        // Start the media engine (audio + video over HPB signaling).
-        if (!_mediaEngine) {
-            _mediaEngine = new TalkMediaEngine(_signaling, this);
-            connect(_mediaEngine, &TalkMediaEngine::mediaConnected, this, [this]() {
-                _stateLabel->setText(QStringLiteral("Verbunden \u2014 Medien aktiv"));
-            });
-            connect(_mediaEngine, &TalkMediaEngine::errorOccurred, this,
-                    [this](const QString &msg) {
-                qCWarning(lcCallWindow) << "Media engine error:" << msg;
-            });
-            connect(_mediaEngine, &TalkMediaEngine::remoteVideoFrame, this, [this](const QImage &frame) {
-                _videoLabel->setPixmap(QPixmap::fromImage(frame));
-                _videoLabel->show();
-            });
-            _mediaEngine->start(_token, _roomSessionId);
-        }
+        _mediaState = MediaState::Connecting;
+        maybeStartMediaEngine();
 #else
         // No media engine on this platform: be honest about it and offer
         // the browser hand-off instead of a silently dead call.
         _mediaFallback->show();
 #endif
+        refreshInCallStatusLine();
         break;
     case State::Ended:
         stopRingTone();
@@ -410,14 +432,70 @@ void CallWindow::applyInCallState()
         if (!_ownActorId.isEmpty() && it.key() == _ownActorId) continue;
         ++remoteCount;
     }
+    _participantCount = remoteCount + 1;
     if (remoteCount > 0 && (_state == State::Connecting || _state == State::Ringing)) {
         qCInfo(lcCallWindow) << "Remote participant picked up, switching to in-call";
         setState(State::InCall);
     } else if (_state == State::InCall) {
-        _stateLabel->setText(QStringLiteral("Verbunden \u2014 %1 im Gespr\u00E4ch")
-                                 .arg(remoteCount + 1));
+        refreshInCallStatusLine();
     }
 }
+
+void CallWindow::refreshInCallStatusLine()
+{
+    QString mediaPart;
+    switch (_mediaState) {
+    case MediaState::Connecting:
+        mediaPart = QStringLiteral("Verbinde Medien\u2026");
+        break;
+    case MediaState::Active:
+        mediaPart = QStringLiteral("Medien aktiv");
+        break;
+    case MediaState::Error:
+        mediaPart = QStringLiteral("Medien fehlen \u2014 Ger\u00E4t pr\u00FCfen");
+        break;
+    case MediaState::None:
+        break;
+    }
+    auto text = QStringLiteral("Verbunden");
+    if (!mediaPart.isEmpty()) {
+        text += QStringLiteral(" \u2014 ") + mediaPart;
+    }
+    text += QStringLiteral(" \u2014 %1 im Gespr\u00E4ch").arg(_participantCount);
+    _stateLabel->setText(text);
+}
+
+#ifdef HAVE_GSTREAMER
+void CallWindow::maybeStartMediaEngine()
+{
+    if (_mediaEngine) return;
+    if (_state != State::InCall) return;
+    // The MCU flow needs the room session id from the REST join response;
+    // joining a running call can reach the in-call state before it arrived.
+    if (_roomSessionId.isEmpty()) return;
+
+    // Start the media engine (audio + video over HPB signaling).
+    _mediaEngine = new TalkMediaEngine(_signaling, this);
+    connect(_mediaEngine, &TalkMediaEngine::mediaConnected, this, [this]() {
+        _mediaState = MediaState::Active;
+        refreshInCallStatusLine();
+    });
+    connect(_mediaEngine, &TalkMediaEngine::errorOccurred, this,
+            [this](const QString &msg) {
+        qCWarning(lcCallWindow) << "Media engine error:" << msg;
+        _mediaState = MediaState::Error;
+        refreshInCallStatusLine();
+    });
+    connect(_mediaEngine, &TalkMediaEngine::remoteVideoFrame, this, [this](const QImage &frame) {
+        _videoLabel->setPixmap(QPixmap::fromImage(frame));
+        _videoLabel->show();
+    });
+    _mediaEngine->start(_token, _roomSessionId);
+    // Apply the pre-join mute ("Stumm beitreten"): start() builds the
+    // pipeline synchronously, so the mute reaches the audio source.
+    _mediaEngine->setMicrophoneEnabled(!_micButton->isChecked());
+}
+#endif
 
 void CallWindow::updateTileRendering()
 {

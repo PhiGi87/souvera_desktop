@@ -12,6 +12,7 @@
 #include "TalkConversationModel.h"
 #include "TalkOcsApi.h"
 #include "TalkMessageWidget.h"
+#include "IncomingCallDialog.h"
 #include "net/SouveraAccountGate.h"
 #include "notifications/NotificationService.h"
 #include "systray.h"
@@ -89,6 +90,7 @@ public:
         const auto isUnread = index.data(TalkConversationModel::IsUnreadRole).toBool();
         const auto isGroup = index.data(TalkConversationModel::IsGroupRole).toBool();
         const auto initial = index.data(TalkConversationModel::AvatarInitialRole).toString();
+        const auto hasCall = index.data(TalkConversationModel::HasCallRole).toBool();
 
         // Avatar circle
         const auto avatarCx = rect.left() + 10 + 20;
@@ -121,10 +123,21 @@ public:
         const auto timeFm = QFontMetrics(timeFont);
         const auto timeX = rect.right() - 10 - (timeStr.isEmpty() ? 0 : timeFm.horizontalAdvance(timeStr));
 
+        // Name — tinted with a call dot while a call runs in this room
+        // (web parity: the running call is visible without opening the room).
+        const auto nameSpace = timeX - textX - 8 - (hasCall ? 16 : 0);
+        const auto elidedName = nameFm.elidedText(name, Qt::ElideRight, nameSpace);
         painter->setFont(nameFont);
-        painter->setPen(theme->color(SouveraTheme::Color::TextPrimary));
-        painter->drawText(QPoint(textX, rect.top() + 12 + nameFm.ascent()),
-                          nameFm.elidedText(name, Qt::ElideRight, timeX - textX - 8));
+        painter->setPen(hasCall ? theme->color(SouveraTheme::Color::Success)
+                                : theme->color(SouveraTheme::Color::TextPrimary));
+        painter->drawText(QPoint(textX, rect.top() + 12 + nameFm.ascent()), elidedName);
+        if (hasCall) {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(theme->color(SouveraTheme::Color::Success));
+            const auto dotCx = textX + nameFm.horizontalAdvance(elidedName) + 6;
+            const auto dotCy = rect.top() + 12 + nameFm.height() / 2;
+            painter->drawEllipse(QPoint(dotCx, dotCy), 5, 5);
+        }
 
         // Time
         if (!timeStr.isEmpty()) {
@@ -425,7 +438,20 @@ void TalkPanel::setupUi()
     buttonColumn->addWidget(_sendBtn);
     _callBtn = new QPushButton(QStringLiteral("\U0001F4DE Anrufen"), inputBar);
     _callBtn->setObjectName(QStringLiteral("PanelSecondaryBtn"));
-    buttonColumn->addWidget(_callBtn);
+    _callBtn->setFixedHeight(44);
+    _callMuteBtn = new QPushButton(inputBar);
+    _callMuteBtn->setObjectName(QStringLiteral("PanelSecondaryBtn"));
+    _callMuteBtn->setFixedSize(44, 44);
+    _callMuteBtn->setIcon(SouveraTheme::instance()->icon(
+        QStringLiteral("mic-off"), SouveraTheme::Color::TextPrimary));
+    _callMuteBtn->setIconSize(QSize(20, 20));
+    _callMuteBtn->setToolTip(QStringLiteral("Stumm beitreten (Mikrofon aus)"));
+    auto *callRow = new QHBoxLayout;
+    callRow->setContentsMargins(0, 0, 0, 0);
+    callRow->setSpacing(4);
+    callRow->addWidget(_callBtn, 1);
+    callRow->addWidget(_callMuteBtn);
+    buttonColumn->addLayout(callRow);
     inputLayout->addLayout(buttonColumn);
 
     chatLayout->addWidget(inputBar);
@@ -448,7 +474,8 @@ void TalkPanel::setupUi()
     _messageInput->installEventFilter(this);
 
     connect(_sendBtn, &QPushButton::clicked, this, &TalkPanel::sendMessage);
-    connect(_callBtn, &QPushButton::clicked, this, &TalkPanel::startCall);
+    connect(_callBtn, &QPushButton::clicked, this, [this]() { startCall(false); });
+    connect(_callMuteBtn, &QPushButton::clicked, this, [this]() { startCall(true); });
 }
 
 bool TalkPanel::eventFilter(QObject *watched, QEvent *event)
@@ -497,6 +524,7 @@ void TalkPanel::onConversationSelected()
     _lastKnownId = 0;
     _renderedMessages = QJsonArray();
     _chatHeaderLabel->setText(displayName);
+    updateCallButtonText();
 
     // Room switch restarts the long-poll chain: drop any backoff, and let an
     // in-flight long-poll for the previous room finish on its own — its
@@ -511,7 +539,7 @@ void TalkPanel::onConversationSelected()
     _pollTimer->start();
 }
 
-void TalkPanel::startCall()
+void TalkPanel::startCall(bool muted)
 {
     if (_currentToken.isEmpty() || !_accountState) return;
 
@@ -549,6 +577,11 @@ void TalkPanel::startCall()
         if (answer != QMessageBox::Yes) return;
     }
 
+    // A call already runs in this room (web parity): skip the ringback —
+    // the call window goes straight to the connected view as soon as the
+    // participants fetch confirms a remote participant in-call.
+    const auto callAlreadyRunning = _conversationModel->hasCall(token);
+
     // Single-shot join chain: REST join -> signaling room -> startCall.
     // The connections are tracked as members so the lambdas can disconnect
     // on the first emission matching this token without heap bookkeeping.
@@ -575,7 +608,10 @@ void TalkPanel::startCall()
     // Open the call window immediately (connecting state + ringback);
     // the join chain runs in the background.
     _callWindow = new CallWindow(_ocsApi, _signaling, token, name, url,
-                                 _currentUserId, this);
+                                 _currentUserId, callAlreadyRunning, this);
+    if (muted) {
+        _callWindow->setMicrophoneInitiallyMuted(true);
+    }
     _callWindowToken = token;
     _callWindow->show();
     // Pass the room session id to the call window when the REST join responds.
@@ -608,11 +644,26 @@ void TalkPanel::stopBackgroundWork()
     _conversationModel->clear();
 }
 
-void TalkPanel::joinCallForRoom(const QString &roomToken)
+void TalkPanel::joinCallForRoom(const QString &roomToken, bool muted)
 {
     if (roomToken.isEmpty() || !_accountState) return;
+    // The incoming-call dialog offers a muted accept ("Stumm annehmen");
+    // the window-level accepted() connection joins without a muted flag,
+    // so the dialog's choice rides along here (consume-on-read).
+    if (IncomingCallDialog::takeLastAcceptWasMuted()) {
+        muted = true;
+    }
     _currentToken = roomToken;
-    startCall();
+    startCall(muted);
+}
+
+void TalkPanel::updateCallButtonText()
+{
+    if (!_callBtn) return;
+    const auto running = !_currentToken.isEmpty()
+        && _conversationModel->hasCall(_currentToken);
+    _callBtn->setText(running ? QStringLiteral("\U0001F4DE Beitreten")
+                              : QStringLiteral("\U0001F4DE Anrufen"));
 }
 
 void TalkPanel::sendMessage()
@@ -693,6 +744,7 @@ void TalkPanel::onLongPollFailed(const QString &token)
 void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
 {
     _conversationModel->setConversations(conversations);
+    updateCallButtonText();
     if (conversations.isEmpty()) {
         setApiStatus(QStringLiteral("Keine Chats gefunden. Ist Nextcloud Talk (Souvera Link) auf dem Server aktiv?"));
     } else {
