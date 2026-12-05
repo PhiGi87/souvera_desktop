@@ -47,6 +47,11 @@ public:
      *  Unknown/empty tokens report false. */
     [[nodiscard]] bool hasCall(const QString &token) const;
 
+    /** Message id of the room's lastReadMessage cursor (0 when unknown).
+     *  The chat view draws the "Neue Nachrichten" divider just above the
+     *  first message newer than this id. */
+    [[nodiscard]] qint64 lastReadMessage(const QString &token) const;
+
 private:
     QJsonArray _conversations;
 };

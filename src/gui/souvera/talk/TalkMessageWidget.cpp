@@ -4,11 +4,16 @@
  */
 
 #include "TalkMessageWidget.h"
+#include "TalkMessageFormatter.h"
 #include <QPushButton>
 #include <QDesktopServices>
 #include "theme/SouveraTheme.h"
 
+#include <QApplication>
+#include <QClipboard>
+#include <QContextMenuEvent>
 #include <QHBoxLayout>
+#include <QMenu>
 #include <QVBoxLayout>
 #include <QDateTime>
 #include <QPainter>
@@ -67,9 +72,51 @@ TalkMessageWidget::TalkMessageWidget(bool isOwn, QWidget *parent)
 
     applyBubbleStyle();
 
+    // Right-click anywhere on the bubble (including child labels) opens the
+    // message context menu — the filter intercepts the labels' own menus.
+    for (auto *child : std::initializer_list<QObject *>{_bubble, _avatarLabel, _nameLabel, _timestampLabel, _textLabel}) {
+        child->installEventFilter(this);
+    }
+
     connect(SouveraTheme::instance(), &SouveraTheme::themeChanged, this, [this]() {
         applyBubbleStyle();
     });
+}
+
+bool TalkMessageWidget::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::ContextMenu) {
+        auto *contextEvent = static_cast<QContextMenuEvent *>(event);
+        showContextMenu(contextEvent->globalPos());
+        return true;
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void TalkMessageWidget::contextMenuEvent(QContextMenuEvent *event)
+{
+    showContextMenu(event->globalPos());
+}
+
+void TalkMessageWidget::showContextMenu(const QPoint &globalPos)
+{
+    QMenu menu(this);
+    const auto *replyAction = menu.addAction(QStringLiteral("Antworten"));
+    auto *copyAction = menu.addAction(QStringLiteral("Kopieren"));
+    copyAction->setEnabled(!_plainText.trimmed().isEmpty());
+    QAction *deleteAction = nullptr;
+    if (_isOwn) {
+        deleteAction = menu.addAction(QStringLiteral("L\u00F6schen"));
+    }
+
+    const auto *chosen = menu.exec(globalPos);
+    if (chosen == replyAction) {
+        emit replyRequested(_messageId);
+    } else if (chosen == copyAction) {
+        QApplication::clipboard()->setText(_plainText);
+    } else if (deleteAction && chosen == deleteAction) {
+        emit deleteRequested(_messageId);
+    }
 }
 
 void TalkMessageWidget::setMessage(const QJsonObject &msg)
@@ -85,43 +132,44 @@ void TalkMessageWidget::setMessage(const QJsonObject &msg)
     const auto dt = QDateTime::fromSecsSinceEpoch(timestamp);
     _timestampLabel->setText(dt.toString(QStringLiteral("HH:mm")));
 
-    // System messages carry "{actor}"-style templates; the real names live in
-    // messageParameters. Substitute them so users never see raw server code.
     const auto messageParameters = msg.value(QStringLiteral("messageParameters")).toObject();
-    auto renderText = messageText;
-    const auto messageType = msg.value(QStringLiteral("messageType")).toString();
-    if (messageType == QLatin1String("system")) {
-        const auto keys = messageParameters.keys();
-        for (const auto &key : keys) {
-            const auto param = messageParameters.value(key);
-            if (param.isObject()) {
-                const auto displayName = param.toObject().value(QStringLiteral("name")).toString();
-                if (!displayName.isEmpty()) {
-                    renderText.replace(QLatin1Char('{') + key + QLatin1Char('}'), displayName);
-                }
-            } else {
-                // Plain values (e.g. {call-duration}, {timestamp}) substitute
-                // directly instead of rendering as raw {braces}.
-                const auto plain = param.toVariant().toString();
-                if (!plain.isEmpty()) {
-                    renderText.replace(QLatin1Char('{') + key + QLatin1Char('}'), plain);
-                }
-            }
+
+    // Plain substituted text for the clipboard copy (and for system
+    // messages, which keep their plain substitution path below).
+    auto plainText = messageText;
+    const auto keys = messageParameters.keys();
+    for (const auto &key : keys) {
+        const auto param = messageParameters.value(key);
+        auto replacement = param.isObject()
+            ? param.toObject().value(QStringLiteral("name")).toString()
+            : param.toVariant().toString();
+        if (!replacement.isEmpty()) {
+            plainText.replace(QLatin1Char('{') + key + QLatin1Char('}'), replacement);
         }
+    }
+    _plainText = plainText.trimmed();
+
+    if (msg.value(QStringLiteral("messageType")).toString() == QLatin1String("system")) {
+        // System messages keep their plain substitution path (no mention
+        // chips); the formatter only escapes, marks up and linkifies.
+        setMessageText(plainText, QJsonObject());
+    } else {
+        setMessageText(messageText, messageParameters);
     }
 
     const auto fileParam = messageParameters.value(QStringLiteral("file")).toObject();
     if (!fileParam.isEmpty()) {
-        // Show any accompanying text (e.g. "X shared a file") WITH the card.
-        setMessageText(renderText);
+        if (messageText.trimmed() == QLatin1String("{file}")) {
+            // The attachment card below carries the file already — showing
+            // the {file} chip would duplicate it.
+            _textLabel->setVisible(false);
+            _plainText = fileParam.value(QStringLiteral("name")).toString();
+        }
         renderAttachment(fileParam);
-        return;
-    }
-    if (_attachmentCard) {
+    } else if (_attachmentCard) {
         _attachmentCard->deleteLater();
         _attachmentCard = nullptr;
     }
-    setMessageText(renderText);
 
     QPixmap avatar(24, 24);
     avatar.fill(Qt::transparent);
@@ -143,27 +191,34 @@ void TalkMessageWidget::setMessage(const QJsonObject &msg)
     _avatarLabel->setPixmap(avatar);
 }
 
-void TalkMessageWidget::setMessageText(const QString &text)
+void TalkMessageWidget::setReplyContext(const QString &author, const QString &snippet)
+{
+    auto *bubbleLayout = qobject_cast<QVBoxLayout *>(_bubble->layout());
+    if (!bubbleLayout || !_textLabel) return;
+
+    auto *quote = new QLabel(_bubble);
+    quote->setWordWrap(true);
+    quote->setTextFormat(Qt::RichText);
+    quote->setText(QStringLiteral("<b>%1</b><br/>%2")
+        .arg(author.isEmpty() ? QStringLiteral("?") : author.toHtmlEscaped(),
+             snippet.toHtmlEscaped()));
+    quote->setStyleSheet(QStringLiteral(
+        "color: %1; font-size: 11px; border-left: 2px solid %2; "
+        "padding-left: 6px;")
+        .arg(SouveraTheme::instance()->color(SouveraTheme::Color::TextMuted).name(),
+             SouveraTheme::instance()->color(SouveraTheme::Color::Accent).name()));
+
+    // Above the message text, below the header line.
+    bubbleLayout->insertWidget(bubbleLayout->indexOf(_textLabel), quote);
+}
+
+void TalkMessageWidget::setMessageText(const QString &text, const QJsonObject &messageParameters)
 {
     _textLabel->setVisible(true);
-    // Escape first so message content can never become markup, then wrap
-    // URLs in anchors — plain text mode would render them unclickable.
-    const auto escaped = text.toHtmlEscaped();
-    static const QRegularExpression urlRe(QStringLiteral("(https?://[^\\s<>\"']+)"));
-    QString html;
-    qsizetype pos = 0;
-    auto it = urlRe.globalMatch(escaped);
-    while (it.hasNext()) {
-        const auto m = it.next();
-        html += escaped.mid(pos, m.capturedStart() - pos);
-        const auto url = m.captured(1);
-        html += QStringLiteral("<a href=\"%1\">%1</a>").arg(url);
-        pos = m.capturedEnd();
-    }
-    html += escaped.mid(pos);
-
+    // TalkMessageFormatter escapes all message content BEFORE any markup is
+    // introduced, then applies mention chips, markdown and linkification.
     _textLabel->setTextFormat(Qt::RichText);
-    _textLabel->setText(html);
+    _textLabel->setText(TalkMessageFormatter::format(text, messageParameters));
     _textLabel->setOpenExternalLinks(true);
     _textLabel->setTextInteractionFlags(Qt::TextBrowserInteraction
                                         | Qt::TextSelectableByKeyboard);

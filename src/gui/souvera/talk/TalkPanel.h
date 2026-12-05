@@ -10,6 +10,7 @@
 #include <QEvent>
 #include <QHash>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QLabel>
 #include <QMetaObject>
 #include <QPointer>
@@ -39,6 +40,10 @@ public:
     /** Joins the given room and starts/enters its call. @p muted starts the
      *  call with the microphone muted (pre-join toggle, web parity). */
     void joinCallForRoom(const QString &roomToken, bool muted = false);
+    /** Selects and loads the room with the given token — notification
+     *  click-through. When the conversation list has not delivered the room
+     *  yet, the open is applied on the next conversation poll. */
+    void openRoom(const QString &token);
     /** Stops polling (chat, conversations) and drops chat state — used
      *  during app shutdown. */
     void stopBackgroundWork();
@@ -58,6 +63,17 @@ private:
     void setupUi();
     void onConversationSelected();
     void sendMessage();
+    /** Puts the panel into reply mode for the message with the given id:
+     *  shows the quote bar above the input; the next send carries replyTo. */
+    void startReply(qint64 messageId);
+    /** Leaves reply mode and clears the quote bar. */
+    void cancelReply();
+    /** Removes the message from the rendered set (optimistic) and asks the
+     *  server to delete it. */
+    void deleteMessage(qint64 messageId);
+    /** Selects the conversation row with the given token. Returns false
+     *  when the model does not contain it (yet). */
+    bool selectRoomInList(const QString &token);
     /** Starts (or joins) the selected room's call. @p muted joins with the
      *  microphone muted; the call window applies the mute locally — the
      *  server protocol has no muted flag. */
@@ -81,6 +97,8 @@ private:
     QWidget *_chatContainer = nullptr;
     QLabel *_chatHeaderLabel = nullptr;
     QLabel *_apiStatusLabel = nullptr;
+    QWidget *_replyBar = nullptr;  //!< quote bar above the input (reply mode)
+    QLabel *_replyLabel = nullptr;
     QTextEdit *_messageInput = nullptr;
     QPushButton *_sendBtn = nullptr;
     QPushButton *_callBtn = nullptr;
@@ -102,6 +120,8 @@ private:
     qint64 _lastKnownId = 0;
     QString _pendingSentText; // draft restored when the async send fails
     QString _currentUserId;
+    QJsonObject _replyTarget;   //!< message being replied to (empty = off)
+    QString _pendingOpenToken;  //!< openRoom request waiting for the model
 
     // Long-poll chain state — one request in flight at a time.
     bool _longPollInFlight = false;

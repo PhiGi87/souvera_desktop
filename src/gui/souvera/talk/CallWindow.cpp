@@ -27,6 +27,7 @@
 #include <QVBoxLayout>
 #include <QAudioDevice>
 #include <QAudioSink>
+#include <QCameraDevice>
 #include <QLoggingCategory>
 #include <QSettings>
 
@@ -67,6 +68,49 @@ QByteArray makeRingChunk(qint64 &phase)
     return data;
 }
 
+// Participant chime: a subtle two-tone cue (rising when a remote
+// participant joined, falling when one left), played at low amplitude on
+// the configured output device. Same chunked QAudioSink writer pattern as
+// the ring tones.
+constexpr int ChimeSampleRate = 48000;
+constexpr int ChimeChunkMs = 100;
+constexpr int ChimeToneMs = 120;   // duration of each of the two tones
+constexpr int ChimeFadeMs = 10;
+constexpr double ChimeAmplitude = 0.1;
+constexpr double ChimeJoinHz1 = 587.33;  // D5 -> A5: rising pair
+constexpr double ChimeJoinHz2 = 880.0;
+constexpr double ChimeLeaveHz1 = 880.0;  // A5 -> D5: falling pair
+constexpr double ChimeLeaveHz2 = 587.33;
+
+// Generates the next ChimeChunkMs slice of the chime continuing at phase.
+// The chime is complete once phase reaches the total sample count.
+QByteArray makeChimeChunk(bool join, qint64 &phase)
+{
+    const int samples = ChimeSampleRate * ChimeChunkMs / 1000;
+    const int toneSamples = ChimeSampleRate * ChimeToneMs / 1000;
+    const int totalSamples = toneSamples * 2;
+    const int fadeSamples = ChimeSampleRate * ChimeFadeMs / 1000;
+    const double hz1 = join ? ChimeJoinHz1 : ChimeLeaveHz1;
+    const double hz2 = join ? ChimeJoinHz2 : ChimeLeaveHz2;
+    QByteArray data;
+    data.resize(samples * 2);
+    auto *out = reinterpret_cast<qint16 *>(data.data());
+    for (int i = 0; i < samples; ++i, ++phase) {
+        if (phase >= totalSamples) {
+            out[i] = 0;
+            continue;
+        }
+        const double hz = phase < toneSamples ? hz1 : hz2;
+        const int inTone = int(phase % toneSamples);
+        const double fade =
+            qMin(1.0, double(inTone) / fadeSamples)
+            * qMin(1.0, double(toneSamples - inTone) / fadeSamples);
+        out[i] = qint16(qSin(kTwoPi * hz * phase / ChimeSampleRate)
+                        * ChimeAmplitude * 32767.0 * fade);
+    }
+    return data;
+}
+
 } // namespace
 
 CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
@@ -92,6 +136,14 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
     if (_api) {
         connect(_api, &TalkOcsApi::callStarted, this, [this](const QString &startedToken) {
             if (startedToken != _token) return;
+            // The user may have hung up while the call was still being
+            // created (Connecting phase): leave right away so the
+            // join/leave race cannot strand a session in a call nobody is
+            // watching anymore.
+            if (_callLeft) {
+                _api->leaveCall(_token);
+                return;
+            }
             // A freshly created call: the far end is ringing. Ring until
             // someone actually picks up (remote inCall flag), not just until
             // the call is created. When joining an already-running call
@@ -104,7 +156,23 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
         connect(_api, &TalkOcsApi::participantsReceived, this,
                 [this](const QString &token, const QVector<TalkParticipant> &participants) {
             if (token != _token) return;
+            const auto before = remoteInCallActorIds();
             _names.clear();
+            // The REST response is the authoritative participant list:
+            // drop flag entries for actors that left the room entirely so
+            // they cannot linger as phantom in-call participants (which
+            // would keep the "everyone left" detection from ever firing).
+            QSet<QString> freshActors;
+            for (const auto &p : participants) {
+                if (!p.actorId.isEmpty()) freshActors.insert(p.actorId);
+            }
+            for (auto it = _inCallFlags.begin(); it != _inCallFlags.end();) {
+                if (!freshActors.contains(it.key())) {
+                    it = _inCallFlags.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             QStringList flagDump;
             for (const auto &p : participants) {
                 if (p.actorId.isEmpty()) continue;
@@ -118,6 +186,7 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
                                  << "flags:" << flagDump.join(QLatin1Char(','))
                                  << "self:" << _ownActorId
                                  << "state:" << int(_state);
+            notifyInCallFlagChanges(before);
             updateTileRendering();
             applyInCallState();
         });
@@ -145,6 +214,7 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
         connect(_signaling, &TalkSignalingClient::participantsChanged, this,
                 [this](const QString &token, const QVector<TalkParticipant> &participants) {
             if (token != _token) return;
+            const auto before = remoteInCallActorIds();
             for (const auto &p : participants) {
                 if (p.actorId.isEmpty()) continue;
                 _inCallFlags.insert(p.actorId, p.inCall);
@@ -152,6 +222,7 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
                     _names.insert(p.actorId, p.actorId);
                 }
             }
+            notifyInCallFlagChanges(before);
             updateTileRendering();
             applyInCallState();
         });
@@ -278,6 +349,33 @@ void CallWindow::buildUi(const QString &displayName)
     footerLayout->setContentsMargins(24, 12, 24, 20);
     footerLayout->setSpacing(16);
 
+#ifdef HAVE_GSTREAMER
+    // Camera toggle next to the mic (web parity). The Souvera icon set has
+    // no video glyph yet, so a camera text glyph is used, matching the
+    // emoji usage in the incoming call dialog. Checked = camera OFF, the
+    // same "checked = muted" visual the mic button gets from the stylesheet.
+    _cameraButton = new QPushButton(footer);
+    _cameraButton->setObjectName(QStringLiteral("CallToggleButton"));
+    _cameraButton->setFixedSize(56, 56);
+    _cameraButton->setText(QStringLiteral("\U0001F4F7"));
+    _cameraButton->setStyleSheet(QStringLiteral("font-size: 20px;"));
+    _cameraButton->setToolTip(QStringLiteral("Kamera"));
+    _cameraButton->setCheckable(true);
+    _cameraButton->setAccessibleName(QStringLiteral("Kamera"));
+    if (QMediaDevices::videoInputs().isEmpty()) {
+        _cameraButton->setEnabled(false);
+        _cameraButton->setToolTip(QStringLiteral("Keine Kamera verf\u00FCgbar"));
+    }
+    connect(_cameraButton, &QPushButton::toggled, this, [this](bool checked) {
+        qCInfo(lcCallWindow) << "Camera toggled:" << (checked ? "off" : "on");
+        _cameraButton->setText(checked ? QStringLiteral("\U0001F4F7\u0338")
+                                       : QStringLiteral("\U0001F4F7"));
+        if (_mediaEngine) {
+            _mediaEngine->setCameraEnabled(!checked);
+        }
+    });
+    footerLayout->addWidget(_cameraButton);
+#endif
     _micButton = new QPushButton(footer);
     _micButton->setObjectName(QStringLiteral("CallToggleButton"));
     _micButton->setFixedSize(56, 56);
@@ -408,7 +506,9 @@ void CallWindow::setState(State state, const QString &error)
         break;
     case State::Ended:
         stopRingTone();
+        stopChime();
         _durationTimer->stop();
+        if (_remoteGoneTimer) _remoteGoneTimer->stop();
         _stateDot->setStyleSheet(
             QStringLiteral("background: %1; border-radius: 5px;")
             .arg(theme->color(SouveraTheme::Color::Danger).name()));
@@ -439,6 +539,43 @@ void CallWindow::applyInCallState()
     } else if (_state == State::InCall) {
         refreshInCallStatusLine();
     }
+    if (_state == State::InCall) {
+        if (remoteCount > 0) {
+            _sawRemoteInCall = true;
+            if (_remoteGoneTimer) _remoteGoneTimer->stop();
+        } else if (_sawRemoteInCall && !_callLeft) {
+            // In-call alone after someone was here: they will have ended
+            // the call — arm the debounced end (startRemoteGoneWatch).
+            startRemoteGoneWatch();
+        } else if (_remoteGoneTimer) {
+            _remoteGoneTimer->stop();
+        }
+    }
+}
+
+void CallWindow::startRemoteGoneWatch()
+{
+    // Debounced: one flag gap (server-side list race) must not end the
+    // call; the watch re-checks the live flags when it fires.
+    if (!_remoteGoneTimer) {
+        _remoteGoneTimer = new QTimer(this);
+        _remoteGoneTimer->setSingleShot(true);
+        connect(_remoteGoneTimer, &QTimer::timeout, this, [this]() {
+            if (_state != State::InCall || _callLeft) return;
+            if (!remoteInCallActorIds().isEmpty()) return;
+            qCInfo(lcCallWindow) << "All remote participants left, ending call";
+            // Leave like the hangup button does: the call still exists
+            // server-side (we are its last participant) and setState
+            // would otherwise skip the leave.
+            if (_api) {
+                _api->leaveCall(_token);
+                _callLeft = true;
+            }
+            setState(State::Ended,
+                     QStringLiteral("Teilnehmer haben den Anruf beendet"));
+        });
+    }
+    _remoteGoneTimer->start(3000);
 }
 
 void CallWindow::refreshInCallStatusLine()
@@ -465,6 +602,95 @@ void CallWindow::refreshInCallStatusLine()
     _stateLabel->setText(text);
 }
 
+QSet<QString> CallWindow::remoteInCallActorIds() const
+{
+    QSet<QString> actors;
+    for (auto it = _inCallFlags.cbegin(); it != _inCallFlags.cend(); ++it) {
+        if (it.value() == 0) continue;
+        if (!_ownActorId.isEmpty() && it.key() == _ownActorId) continue;
+        actors.insert(it.key());
+    }
+    return actors;
+}
+
+void CallWindow::notifyInCallFlagChanges(const QSet<QString> &before)
+{
+    // Web parity: subtle chimes only for remote changes during an active
+    // call — never for the pickup transition itself (state was not yet
+    // in-call when the flags changed) and never for self.
+    if (_state != State::InCall) return;
+    const auto after = remoteInCallActorIds();
+    int joined = 0;
+    int left = 0;
+    for (const auto &actor : after) {
+        if (!before.contains(actor)) ++joined;
+    }
+    for (const auto &actor : before) {
+        if (!after.contains(actor)) ++left;
+    }
+    if (joined > 0) {
+        playParticipantChime(true);
+    } else if (left > 0) {
+        playParticipantChime(false);
+    }
+}
+
+void CallWindow::playParticipantChime(bool joined)
+{
+    // A chime already playing is simply restarted: overlapping identical
+    // cues would be more annoying than the tiny gap this can produce.
+    stopChime();
+    QAudioFormat format;
+    format.setSampleRate(ChimeSampleRate);
+    format.setChannelCount(1);
+    format.setSampleFormat(QAudioFormat::Int16);
+    // Same output device as the ring tones and the media engine sinks.
+    const QAudioDevice device = MediaDeviceSettings::outputDevice();
+    _chimeSink = new QAudioSink(device, format, this);
+    _chimeIo = _chimeSink->start();
+    if (!_chimeIo) {
+        qCWarning(lcCallWindow) << "Participant chime failed to start";
+        delete _chimeSink;
+        _chimeSink = nullptr;
+        return;
+    }
+    _chimeJoin = joined;
+    _chimePhase = 0;
+    _chimeTimer = new QTimer(this);
+    _chimeTimer->setInterval(ChimeChunkMs);
+    const int totalSamples = ChimeSampleRate * ChimeToneMs * 2 / 1000;
+    connect(_chimeTimer, &QTimer::timeout, this, [this, totalSamples]() {
+        if (!_chimeIo) return;
+        _chimeIo->write(makeChimeChunk(_chimeJoin, _chimePhase));
+        if (_chimePhase >= totalSamples) {
+            // Done writing: stop feeding and free the sink once the last
+            // chunk has drained instead of cutting it off mid-tone.
+            _chimeTimer->stop();
+            QTimer::singleShot(300, this, [this]() { stopChime(); });
+        }
+    });
+    _chimeTimer->start();
+    qCInfo(lcCallWindow) << "Participant chime:" << (joined ? "join" : "leave");
+}
+
+void CallWindow::stopChime()
+{
+    if (_chimeTimer) {
+        _chimeTimer->stop();
+        delete _chimeTimer;
+        _chimeTimer = nullptr;
+    }
+    if (_chimeIo) {
+        _chimeIo->close();
+        _chimeIo = nullptr;
+    }
+    if (_chimeSink) {
+        _chimeSink->stop();
+        delete _chimeSink;
+        _chimeSink = nullptr;
+    }
+}
+
 #ifdef HAVE_GSTREAMER
 void CallWindow::maybeStartMediaEngine()
 {
@@ -483,8 +709,33 @@ void CallWindow::maybeStartMediaEngine()
     connect(_mediaEngine, &TalkMediaEngine::errorOccurred, this,
             [this](const QString &msg) {
         qCWarning(lcCallWindow) << "Media engine error:" << msg;
-        _mediaState = MediaState::Error;
+        if (_state != State::InCall || _callLeft) return;
+        if (_mediaRestartAttempted) {
+            // The restart already failed once: stay in the error state
+            // instead of retry-looping.
+            _mediaState = MediaState::Error;
+            refreshInCallStatusLine();
+            return;
+        }
+        // Resilience for device hiccups (unplugged headset, USB camera
+        // re-enumeration): rebuild the pipeline once after a short pause.
+        _mediaRestartAttempted = true;
+        _mediaState = MediaState::Connecting;
         refreshInCallStatusLine();
+        QTimer::singleShot(2000, this, [this]() {
+            if (_state != State::InCall || _callLeft || !_mediaEngine) return;
+            qCInfo(lcCallWindow) << "Restarting media engine once after error";
+            _mediaEngine->stop();
+            _mediaEngine->start(_token, _roomSessionId);
+            // The fresh pipeline starts unmuted/unfiltered: re-apply the
+            // current toggle states.
+            _mediaEngine->setMicrophoneEnabled(!_micButton->isChecked());
+            if (_cameraButton) {
+                _mediaEngine->setCameraEnabled(!_cameraButton->isChecked());
+            }
+            _mediaState = MediaState::Connecting;
+            refreshInCallStatusLine();
+        });
     });
     connect(_mediaEngine, &TalkMediaEngine::remoteVideoFrame, this, [this](const QImage &frame) {
         _videoLabel->setPixmap(QPixmap::fromImage(frame));
@@ -492,8 +743,12 @@ void CallWindow::maybeStartMediaEngine()
     });
     _mediaEngine->start(_token, _roomSessionId);
     // Apply the pre-join mute ("Stumm beitreten"): start() builds the
-    // pipeline synchronously, so the mute reaches the audio source.
+    // pipeline synchronously, so the mute reaches the audio source. The
+    // camera gate state is applied to the video valve the same way.
     _mediaEngine->setMicrophoneEnabled(!_micButton->isChecked());
+    if (_cameraButton) {
+        _mediaEngine->setCameraEnabled(!_cameraButton->isChecked());
+    }
 }
 #endif
 
@@ -630,6 +885,7 @@ void CallWindow::leaveCallAndCleanup()
     }
 #endif
     stopRingTone();
+    stopChime();
 }
 
 void CallWindow::releaseRoomSession()

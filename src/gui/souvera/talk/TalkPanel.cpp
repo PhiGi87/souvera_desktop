@@ -15,11 +15,13 @@
 #include "IncomingCallDialog.h"
 #include "net/SouveraAccountGate.h"
 #include "notifications/NotificationService.h"
+#include "settings/MediaDeviceSettings.h"
 #include "systray.h"
 
 #include "account.h"
 #include "accountstate.h"
 
+#include <QAudioSink>
 #include <QDateTime>
 #include <QTimer>
 #include <QHBoxLayout>
@@ -52,6 +54,138 @@ constexpr int ConvPollIntervalMs = 30 * 1000;
 qint64 messageIdOf(const QJsonObject &msg)
 {
     return static_cast<qint64>(msg.value(QStringLiteral("id")).toDouble());
+}
+
+/** One-line plain preview of a message with {placeholders} substituted. */
+QString plainSnippetOf(const QJsonObject &msg)
+{
+    auto text = msg.value(QStringLiteral("message")).toString();
+    const auto params = msg.value(QStringLiteral("messageParameters")).toObject();
+    const auto keys = params.keys();
+    for (const auto &key : keys) {
+        const auto param = params.value(key);
+        const auto replacement = param.isObject()
+            ? param.toObject().value(QStringLiteral("name")).toString()
+            : param.toVariant().toString();
+        if (!replacement.isEmpty()) {
+            text.replace(QLatin1Char('{') + key + QLatin1Char('}'), replacement);
+        }
+    }
+    text.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    return text.size() > 60 ? text.left(60) + QStringLiteral("\u2026") : text;
+}
+
+/**
+ * @brief Resolves a message's replyTo reference against the rendered batch.
+ *
+ * @param parentsById Messages of the rendered batch keyed by id.
+ * @param author Receives the quoted message's author display name.
+ * @param snippet Receives a one-line plain preview of the quoted message.
+ * @return false when the message carries no replyTo or the quoted message
+ *         is not available (neither embedded nor in the batch).
+ */
+bool resolveReplyContext(const QJsonObject &msg, const QHash<qint64, QJsonObject> &parentsById,
+                         QString *author, QString *snippet)
+{
+    const auto replyToVal = msg.value(QStringLiteral("replyTo"));
+    qint64 replyId = 0;
+    QJsonObject direct;
+    if (replyToVal.isDouble()) {
+        replyId = static_cast<qint64>(replyToVal.toDouble());
+    } else if (replyToVal.isObject()) {
+        direct = replyToVal.toObject();
+        replyId = static_cast<qint64>(direct.value(QStringLiteral("id")).toDouble());
+    }
+    if (replyId <= 0) return false;
+
+    QJsonObject parent;
+    if (!direct.isEmpty() && !direct.value(QStringLiteral("message")).toString().isEmpty()) {
+        // The server embedded the quoted message directly.
+        parent = direct;
+    } else {
+        const auto it = parentsById.constFind(replyId);
+        if (it == parentsById.constEnd()) return false; // not in the batch
+        parent = it.value();
+    }
+
+    *author = parent.value(QStringLiteral("actorDisplayName")).toString();
+    if (author->isEmpty()) *author = parent.value(QStringLiteral("actorId")).toString();
+    *snippet = plainSnippetOf(parent);
+    return true;
+}
+
+// Two-tone new-message chime (880 Hz → 1320 Hz, ~150 ms total) — the audio
+// counterpart of the tray notification. Fed in small chunks like the call
+// ring tone so writes never block the UI thread.
+constexpr int PingSampleRate = 48000;
+constexpr int PingChunkMs = 50;
+constexpr int PingChunks = 3; //!< 3 × 50 ms = 150 ms (two tones + silence)
+
+constexpr double kTwoPi = 6.28318530717958647692;
+
+/** Next PingChunkMs slice of the chime; chunkIndex >= 2 yields silence. */
+QByteArray makePingChunk(int chunkIndex)
+{
+    const int samples = PingSampleRate * PingChunkMs / 1000;
+    QByteArray data;
+    data.resize(samples * 2);
+    auto *out = reinterpret_cast<qint16 *>(data.data());
+    const double hz = chunkIndex == 0 ? 880.0 : 1320.0;
+    const qint64 toneSamples = qint64(PingSampleRate) / 10; // both tones: 100 ms
+    const qint64 fadeIn = qint64(PingSampleRate) / 200;     // 5 ms click-free edges
+    for (int i = 0; i < samples; ++i) {
+        if (chunkIndex >= 2) {
+            out[i] = 0;
+            continue;
+        }
+        const qint64 phase = qint64(chunkIndex) * samples + i;
+        auto gain = 1.0;
+        if (phase < fadeIn) gain = double(phase) / fadeIn;
+        if (phase > toneSamples - fadeIn) {
+            gain = qMin(gain, double(toneSamples - phase) / fadeIn);
+        }
+        out[i] = qint16(qSin(kTwoPi * hz * phase / PingSampleRate) * 0.12 * gain * 32767.0);
+    }
+    return data;
+}
+
+/** Plays the new-message chime on the configured output device; the sink
+ *  frees itself once the buffered audio has drained. */
+void playNewMessagePing(QObject *parent)
+{
+    QAudioFormat format;
+    format.setSampleRate(PingSampleRate);
+    format.setChannelCount(1);
+    format.setSampleFormat(QAudioFormat::Int16);
+    auto *sink = new QAudioSink(MediaDeviceSettings::outputDevice(), format, parent);
+    auto *io = sink->start();
+    if (!io) {
+        qCWarning(lcTalkPanel) << "New-message chime could not start";
+        sink->deleteLater();
+        return;
+    }
+    auto *chunkTimer = new QTimer(sink);
+    QObject::connect(chunkTimer, &QTimer::timeout, sink,
+        [io, sink, chunkTimer, chunk = 0]() mutable {
+            if (chunk >= PingChunks) {
+                chunkTimer->stop();
+                chunkTimer->deleteLater();
+                // Let the buffered audio drain, then release the device.
+                QTimer::singleShot(100, sink, [sink]() {
+                    sink->stop();
+                    sink->deleteLater();
+                });
+                return;
+            }
+            io->write(makePingChunk(chunk));
+            ++chunk;
+        });
+    chunkTimer->start(PingChunkMs);
+    // Safety net in case the drain callback never fires.
+    QTimer::singleShot(1000, sink, [sink]() {
+        sink->stop();
+        sink->deleteLater();
+    });
 }
 
 // Conversation list delegate (WhatsApp-style rows) ----------------------------
@@ -249,6 +383,7 @@ TalkPanel::TalkPanel(QWidget *parent)
             // Server confirmed: the draft can go now.
             _pendingSentText.clear();
             _messageInput->clear();
+            cancelReply();
             _lastKnownId = 0;
             _ocsApi->fetchMessages(_currentToken);
         }
@@ -291,6 +426,8 @@ void TalkPanel::setAccountState(AccountState *state)
     _lastCallStartByToken.clear();
     _convBaselineDone = false;
     emit unreadMessagesChanged(0);
+    cancelReply();
+    _pendingOpenToken.clear();
     if (_callJoinedConn) QObject::disconnect(_callJoinedConn);
     if (_roomJoinedConn) QObject::disconnect(_roomJoinedConn);
     _conversationModel->clear();
@@ -399,6 +536,29 @@ void TalkPanel::setupUi()
     _chatScroll->setWidget(_chatContainer);
     chatLayout->addWidget(_chatScroll, 1);
 
+    // Reply quote bar — shown in reply mode, carries the message being
+    // answered; sending then includes the replyTo id.
+    _replyBar = new QWidget(chatWidget);
+    _replyBar->setObjectName(QStringLiteral("TalkReplyBar"));
+    auto *replyLayout = new QHBoxLayout(_replyBar);
+    replyLayout->setContentsMargins(12, 4, 12, 4);
+    replyLayout->setSpacing(6);
+    _replyLabel = new QLabel(_replyBar);
+    _replyLabel->setWordWrap(true);
+    replyLayout->addWidget(_replyLabel, 1);
+    auto *cancelReplyBtn = new QPushButton(QStringLiteral("\u2715"), _replyBar);
+    cancelReplyBtn->setObjectName(QStringLiteral("PanelSecondaryBtn"));
+    cancelReplyBtn->setFixedSize(24, 24);
+    cancelReplyBtn->setToolTip(QStringLiteral("Antwort abbrechen"));
+    connect(cancelReplyBtn, &QPushButton::clicked, this, &TalkPanel::cancelReply);
+    replyLayout->addWidget(cancelReplyBtn);
+    _replyBar->setStyleSheet(QStringLiteral(
+        "background-color: %1; border-top: 1px solid %2;")
+        .arg(SouveraTheme::instance()->color(SouveraTheme::Color::Surface).name(),
+             SouveraTheme::instance()->color(SouveraTheme::Color::Border).name()));
+    _replyBar->setVisible(false);
+    chatLayout->addWidget(_replyBar);
+
     auto *inputBar = new QWidget(chatWidget);
     inputBar->setObjectName(QStringLiteral("PanelToolbar"));
     auto *inputLayout = new QHBoxLayout(inputBar);
@@ -483,10 +643,12 @@ bool TalkPanel::eventFilter(QObject *watched, QEvent *event)
     if (watched == _messageInput && event->type() == QEvent::KeyPress) {
         auto *keyEvent = static_cast<QKeyEvent *>(event);
         if (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter) {
-            if (!(keyEvent->modifiers() & Qt::ShiftModifier)) {
-                sendMessage();
-                return true;
+            // Enter and Ctrl+Return send; Shift+Enter inserts a newline.
+            if (keyEvent->modifiers() & Qt::ShiftModifier) {
+                return QWidget::eventFilter(watched, event);
             }
+            sendMessage();
+            return true;
         }
     }
     return QWidget::eventFilter(watched, event);
@@ -523,6 +685,7 @@ void TalkPanel::onConversationSelected()
     _currentToken = token;
     _lastKnownId = 0;
     _renderedMessages = QJsonArray();
+    cancelReply();
     _chatHeaderLabel->setText(displayName);
     updateCallButtonText();
 
@@ -547,9 +710,16 @@ void TalkPanel::startCall(bool muted)
     if (!acc) return;
 
     if (_callWindow) {
-        _callWindow->raise();
-        _callWindow->activateWindow();
-        return;
+        if (_callWindow->roomToken() == _currentToken) {
+            // Already in this call: bring the window to front.
+            _callWindow->raise();
+            _callWindow->activateWindow();
+            return;
+        }
+        // A call in ANOTHER room is active: the server allows only one
+        // call per session — close() runs the clean leave flow; the
+        // QPointer clears itself when the window is destroyed.
+        _callWindow->close();
     }
 
     const auto displayName = _conversationList->currentIndex()
@@ -636,6 +806,8 @@ void TalkPanel::stopBackgroundWork()
     _lastKnownId = 0;
     _renderedMessages = QJsonArray();
     _pendingSentText.clear();
+    cancelReply();
+    _pendingOpenToken.clear();
     _lastUnreadByToken.clear();
     _lastCallStartByToken.clear();
     _convBaselineDone = false;
@@ -674,8 +846,76 @@ void TalkPanel::sendMessage()
     qCInfo(lcTalkPanel) << "Sending message to" << _currentToken;
     // The input is only cleared when the server confirms (messageSent) —
     // clearing before the async send would destroy the draft on failure.
+    // In reply mode the quoted message id rides along as replyTo.
+    const auto replyTo = static_cast<qint64>(_replyTarget.value(QStringLiteral("id")).toDouble());
     _pendingSentText = text;
-    _ocsApi->sendMessage(_currentToken, text);
+    _ocsApi->sendMessage(_currentToken, text, replyTo);
+}
+
+void TalkPanel::startReply(qint64 messageId)
+{
+    for (const auto &v : _renderedMessages) {
+        const auto obj = v.toObject();
+        if (messageIdOf(obj) != messageId) continue;
+        _replyTarget = obj;
+        const auto author = obj.value(QStringLiteral("actorDisplayName")).toString();
+        _replyLabel->setText(QStringLiteral("Antworten auf %1: %2")
+            .arg(author.isEmpty() ? QStringLiteral("?") : author, plainSnippetOf(obj)));
+        _replyBar->setVisible(true);
+        _messageInput->setFocus();
+        return;
+    }
+}
+
+void TalkPanel::cancelReply()
+{
+    _replyTarget = QJsonObject();
+    if (_replyBar) _replyBar->setVisible(false);
+}
+
+void TalkPanel::deleteMessage(qint64 messageId)
+{
+    if (_currentToken.isEmpty()) return;
+    // A reply to the message being deleted loses its target.
+    if (static_cast<qint64>(_replyTarget.value(QStringLiteral("id")).toDouble()) == messageId) {
+        cancelReply();
+    }
+    // Optimistic removal — a full-page refetch restores the message if the
+    // server rejects the delete (apiError is shown in that case).
+    for (int i = 0; i < _renderedMessages.size(); ++i) {
+        if (messageIdOf(_renderedMessages.at(i).toObject()) == messageId) {
+            _renderedMessages.removeAt(i);
+            break;
+        }
+    }
+    rebuildChatArea(_renderedMessages);
+    qCInfo(lcTalkPanel) << "Deleting message" << messageId << "from" << _currentToken;
+    _ocsApi->deleteMessage(_currentToken, messageId);
+}
+
+bool TalkPanel::selectRoomInList(const QString &token)
+{
+    const auto *model = _conversationList->model();
+    for (int row = 0; row < model->rowCount(); ++row) {
+        const auto idx = model->index(row, 0);
+        if (idx.data(TalkConversationModel::TokenRole).toString() == token) {
+            _conversationList->setCurrentIndex(idx);
+            onConversationSelected();
+            return true;
+        }
+    }
+    return false;
+}
+
+void TalkPanel::openRoom(const QString &token)
+{
+    if (token.isEmpty() || !_accountState) return;
+    if (!selectRoomInList(token)) {
+        // The conversation list has not delivered this room yet — retry on
+        // the next conversation poll instead of opening a bare token.
+        _pendingOpenToken = token;
+        _ocsApi->fetchConversations();
+    }
 }
 
 void TalkPanel::pollMessages()
@@ -787,6 +1027,8 @@ void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
                     tray->showMessage(QStringLiteral("Neue Nachricht"), body,
                                       QSystemTrayIcon::Information);
                 }
+                // Quiet two-tone chime, same condition as the tray message.
+                playNewMessagePing(this);
             }
         }
         _lastUnreadByToken.insert(token, unread);
@@ -816,6 +1058,15 @@ void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
         _convBaselineDone = true;
     }
     emit unreadMessagesChanged(static_cast<int>(totalUnread));
+
+    // A notification click-through requested a room the list did not have
+    // yet — apply it now that the model is populated.
+    if (!_pendingOpenToken.isEmpty()) {
+        const auto token = _pendingOpenToken;
+        _pendingOpenToken.clear();
+        qCInfo(lcTalkPanel) << "Applying pending openRoom for" << token;
+        selectRoomInList(token);
+    }
 }
 
 void TalkPanel::onMessagesReceived(const QJsonArray &messages, const QString &token)
@@ -909,6 +1160,29 @@ void TalkPanel::rebuildChatArea(const QJsonArray &messages)
     layout->setSpacing(4);
     layout->addStretch();
 
+    // Unread divider (web parity): rendered just above the first message
+    // newer than the room's lastReadMessage cursor. The messages arrive
+    // newest-first, so the oldest unread one is the last match scanning
+    // from the end.
+    const auto lastReadId = _conversationModel->lastReadMessage(_currentToken);
+    int oldestUnreadIndex = -1;
+    if (lastReadId > 0) {
+        for (int i = messages.size() - 1; i >= 0; --i) {
+            if (messageIdOf(messages.at(i).toObject()) > lastReadId) {
+                oldestUnreadIndex = i;
+                break;
+            }
+        }
+    }
+
+    // Reply parents: the batch keyed by id, used to resolve replyTo refs.
+    QHash<qint64, QJsonObject> parentsById;
+    parentsById.reserve(messages.size());
+    for (const auto &v : messages) {
+        const auto obj = v.toObject();
+        parentsById.insert(messageIdOf(obj), obj);
+    }
+
     // The Talk API returns messages newest-first; render oldest→newest so the
     // latest message is always at the BOTTOM (WhatsApp-style).
     QDate lastDate;
@@ -929,8 +1203,30 @@ void TalkPanel::rebuildChatArea(const QJsonArray &messages)
             layout->addWidget(dateLabel);
         }
 
+        // "── Neue Nachrichten ──" above the first unread message
+        if (i == oldestUnreadIndex) {
+            auto *divider = new QLabel(QStringLiteral("\u2500\u2500 Neue Nachrichten \u2500\u2500"), _chatContainer);
+            divider->setObjectName(QStringLiteral("PanelPlaceholder"));
+            divider->setAlignment(Qt::AlignCenter);
+            layout->addWidget(divider);
+        }
+
         auto *msgWidget = new TalkMessageWidget(isOwn, _chatContainer);
         msgWidget->setMessage(msgObj);
+        connect(msgWidget, &TalkMessageWidget::replyRequested,
+                this, &TalkPanel::startReply);
+        connect(msgWidget, &TalkMessageWidget::deleteRequested,
+                this, &TalkPanel::deleteMessage);
+
+        // Quoted parent for replies — only when the referenced message is
+        // available here (embedded or in the rendered batch); fetching it
+        // separately is overkill.
+        QString replyAuthor;
+        QString replySnippet;
+        if (resolveReplyContext(msgObj, parentsById, &replyAuthor, &replySnippet)) {
+            msgWidget->setReplyContext(replyAuthor, replySnippet);
+        }
+
         layout->addWidget(msgWidget);
     }
 

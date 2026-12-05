@@ -26,6 +26,7 @@ namespace OCC {
 namespace {
 constexpr auto kWebrtcbinName = "talk-sendrecv";
 constexpr auto kVideoAppsinkName = "remote-video-sink";
+constexpr auto kVideoValveName = "video-valve";
 constexpr double kTwoPi = 6.28318530717958647692;
 
 // Per-session context threaded through the promise callbacks: the MCU uses
@@ -90,6 +91,21 @@ QString deviceRoleForLog(bool audio, bool sink)
     if (audio) return sink ? QStringLiteral("output") : QStringLiteral("input");
     return QStringLiteral("camera");
 }
+
+// Human-readable ICE connection state for the diagnostic log lines.
+const char *iceConnectionStateName(GstWebRTCICEConnectionState state)
+{
+    switch (state) {
+    case GST_WEBRTC_ICE_CONNECTION_STATE_NEW: return "new";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_CHECKING: return "checking";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_CONNECTED: return "connected";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_COMPLETED: return "completed";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_FAILED: return "failed";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_DISCONNECTED: return "disconnected";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_CLOSED: return "closed";
+    default: return "unknown";
+    }
+}
 } // namespace
 
 TalkMediaEngine::TalkMediaEngine(TalkSignalingClient *signaling, QObject *parent)
@@ -137,6 +153,23 @@ void TalkMediaEngine::setMicrophoneEnabled(bool enabled)
             gst_object_unref(src);
         }
     }
+}
+
+void TalkMediaEngine::setCameraEnabled(bool enabled)
+{
+    if (_cameraEnabled == enabled) return;
+    _cameraEnabled = enabled;
+    qCInfo(lcTalkMediaEngine) << "Camera send"
+                              << (enabled ? "enabled" : "disabled (valve drops buffers)");
+    if (!_pipeline) return;
+    auto *valve = gst_bin_get_by_name(GST_BIN(_pipeline), kVideoValveName);
+    if (!valve) {
+        // No camera source in this pipeline (the video branch was not
+        // built): nothing to gate.
+        return;
+    }
+    g_object_set(valve, "drop", gboolean(!enabled), nullptr);
+    gst_object_unref(valve);
 }
 
 gboolean TalkMediaEngine::onBusMessageCb(GstBus *, GstMessage *msg, gpointer user_data)
@@ -216,6 +249,9 @@ void TalkMediaEngine::buildPipeline()
     auto *audiosrc = createSourceElement(true);
     if (audiosrc) gst_object_ref_sink(audiosrc);
     if (audiosrc) {
+        // Name the source so setMicrophoneEnabled() can find it by name —
+        // device-created elements get auto names otherwise.
+        gst_element_set_name(audiosrc, "audio-src");
         auto *conv = gst_element_factory_make("audioconvert", nullptr);
         auto *resample = gst_element_factory_make("audioresample", nullptr);
         auto *queue = gst_element_factory_make("queue", nullptr);
@@ -231,7 +267,10 @@ void TalkMediaEngine::buildPipeline()
         qCWarning(lcTalkMediaEngine) << "No audio source, audio send disabled";
     }
 
-    // Video send
+    // Video send. The valve between capsfilter and encoder gates the
+    // stream: with drop=true the buffers never reach the encoder, it
+    // stalls and the MCU sees a paused track (web parity for the camera
+    // toggle, setCameraEnabled()).
     auto *videosrc = createSourceElement(false);
     if (videosrc) gst_object_ref_sink(videosrc);
     if (videosrc) {
@@ -241,13 +280,24 @@ void TalkMediaEngine::buildPipeline()
         auto *capsflt = gst_element_factory_make("capsfilter", nullptr);
         auto *caps = gst_caps_from_string("video/x-raw,width=640,height=480,framerate=15/1");
         g_object_set(capsflt, "caps", caps, nullptr); gst_caps_unref(caps);
+        auto *valve = gst_element_factory_make("valve", kVideoValveName);
+        if (valve) {
+            g_object_set(valve, "drop", gboolean(!_cameraEnabled), nullptr);
+        } else {
+            qCWarning(lcTalkMediaEngine) << "No valve element, camera toggle cannot gate the stream";
+        }
         auto *queue = gst_element_factory_make("queue", nullptr);
         auto *enc = gst_element_factory_make("vp8enc", nullptr);
         g_object_set(enc, "deadline", 1, "cpu-used", 8, "threads", 2, nullptr);
         auto *pay = gst_element_factory_make("rtpvp8pay", nullptr);
         g_object_set(pay, "mtu", 1200, nullptr);
-        gst_bin_add_many(GST_BIN(_pipeline), videosrc, conv, scale, rate, capsflt, queue, enc, pay, nullptr);
-        gst_element_link_many(videosrc, conv, scale, rate, capsflt, queue, enc, pay, nullptr);
+        if (valve) {
+            gst_bin_add_many(GST_BIN(_pipeline), videosrc, conv, scale, rate, capsflt, valve, queue, enc, pay, nullptr);
+            gst_element_link_many(videosrc, conv, scale, rate, capsflt, valve, queue, enc, pay, nullptr);
+        } else {
+            gst_bin_add_many(GST_BIN(_pipeline), videosrc, conv, scale, rate, capsflt, queue, enc, pay, nullptr);
+            gst_element_link_many(videosrc, conv, scale, rate, capsflt, queue, enc, pay, nullptr);
+        }
         auto *srcPad = gst_element_get_static_pad(pay, "src");
         auto *sinkPad = gst_element_request_pad_simple(_webrtcbin, "sink_%u");
         gst_pad_link(srcPad, sinkPad);
@@ -277,8 +327,13 @@ void TalkMediaEngine::buildPipeline()
         G_CALLBACK(&TalkMediaEngine::onNegotiationNeededCb), this);
     _iceCandidateHandlerId = g_signal_connect(_webrtcbin, "on-ice-candidate",
         G_CALLBACK(&TalkMediaEngine::onIceCandidateCb), this);
-    g_signal_connect(_webrtcbin, "on-ice-gathering-state-notify",
+    // webrtcbin exposes the ICE states as GObject properties on this
+    // GStreamer (1.22): hook the standard property notify signals — there
+    // are no dedicated "on-ice-*-state-notify" signals in this version.
+    g_signal_connect(_webrtcbin, "notify::ice-gathering-state",
         G_CALLBACK(&TalkMediaEngine::onIceGatheringStateNotifyCb), this);
+    g_signal_connect(_webrtcbin, "notify::ice-connection-state",
+        G_CALLBACK(&TalkMediaEngine::onIceConnectionStateNotifyCb), this);
 
     gst_element_set_state(_pipeline, GST_STATE_PLAYING);
     qCInfo(lcTalkMediaEngine) << "Media pipeline started for room" << _roomToken;
@@ -298,6 +353,10 @@ void TalkMediaEngine::destroyPipeline()
     }
     _subscribers.clear();
     _awaitingPublisherOffer = false;
+    // The publisher session id belonged to the destroyed webrtcbin: without
+    // the reset a restarted pipeline would misroute offers/candidates of
+    // the old session id.
+    _offerSid.clear();
     _negotiationHandlerId = 0;
     _iceCandidateHandlerId = 0;
 }
@@ -499,11 +558,21 @@ void TalkMediaEngine::onIceCandidateCb(GstElement *wb, guint mlineIndex,
     emit self->sendSignalingMessage(data);
 }
 
-void TalkMediaEngine::onIceGatheringStateNotifyCb(GstElement *webrtcbin, gpointer)
+void TalkMediaEngine::onIceGatheringStateNotifyCb(GObject *object, GParamSpec *,
+                                                  gpointer)
 {
     GstWebRTCICEGatheringState state;
-    g_object_get(webrtcbin, "ice-gathering-state", &state, nullptr);
+    g_object_get(object, "ice-gathering-state", &state, nullptr);
     qCInfo(lcTalkMediaEngine) << "ICE gathering state:" << int(state);
+}
+
+void TalkMediaEngine::onIceConnectionStateNotifyCb(GObject *object, GParamSpec *,
+                                                   gpointer)
+{
+    GstWebRTCICEConnectionState state;
+    g_object_get(object, "ice-connection-state", &state, nullptr);
+    qCInfo(lcTalkMediaEngine) << "ICE connection state:" << int(state)
+                              << iceConnectionStateName(state);
 }
 
 void TalkMediaEngine::onRemoteDescriptionSetCb(GstPromise *promise, gpointer user_data)
@@ -693,6 +762,8 @@ void TalkMediaEngine::startSubscriberSession(const QString &sid, const QString &
         G_CALLBACK(&TalkMediaEngine::onWebrtcPadAddedCb), this);
     g_signal_connect(wb, "on-ice-candidate",
         G_CALLBACK(&TalkMediaEngine::onIceCandidateCb), this);
+    g_signal_connect(wb, "notify::ice-connection-state",
+        G_CALLBACK(&TalkMediaEngine::onIceConnectionStateNotifyCb), this);
     gst_element_sync_state_with_parent(wb);
     handleOffer(wb, sdp);
 }

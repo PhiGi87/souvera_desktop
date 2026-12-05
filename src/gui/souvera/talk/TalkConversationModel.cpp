@@ -153,4 +153,15 @@ bool TalkConversationModel::hasCall(const QString &token) const
     return false;
 }
 
+qint64 TalkConversationModel::lastReadMessage(const QString &token) const
+{
+    for (const auto &v : _conversations) {
+        const auto obj = v.toObject();
+        if (obj.value(QStringLiteral("token")).toString() == token) {
+            return static_cast<qint64>(obj.value(QStringLiteral("lastReadMessage")).toDouble());
+        }
+    }
+    return 0;
+}
+
 } // namespace OCC

@@ -44,7 +44,15 @@ public:
      * longPollCompleted; other failures are reported via longPollFailed.
      */
     void longPollMessages(const QString &token, qint64 lastKnownId);
-    void sendMessage(const QString &token, const QString &text);
+    /**
+     * @brief Sends a chat message (POST chat/{token}, form body).
+     * @param replyTo Message id this message replies to; 0 sends a normal
+     *                message (no replyTo form field is added).
+     */
+    void sendMessage(const QString &token, const QString &text, qint64 replyTo = 0);
+    /** Deletes a chat message (DELETE chat/{token}/{messageId}). The server
+     *  rejects messages the own actor is not allowed to delete. */
+    void deleteMessage(const QString &token, qint64 messageId);
 
     // Native call layer (the mobile-app flow: join/leave over the REST API).
     void joinCall(const QString &token, int flags = 0);
@@ -87,7 +95,7 @@ signals:
 private:
     void conversationsRequest(const QString &apiBase, bool isV1Retry);
     void messagesRequest(const QString &apiBase, const QString &token, qint64 lastKnownId);
-    void sendRequest(const QString &token, const QString &text);
+    void sendRequest(const QString &token, const QString &text, qint64 replyTo);
     void participantsRequest(const QString &apiBase, const QString &token);
 
     AccountState *_accountState = nullptr;

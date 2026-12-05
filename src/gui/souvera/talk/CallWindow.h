@@ -8,6 +8,7 @@
 
 #include <QElapsedTimer>
 #include <QHash>
+#include <QSet>
 #include <QVBoxLayout>
 #include <QUrl>
 #include <QWidget>
@@ -33,9 +34,11 @@ class TalkMediaEngine;
  * Opens immediately when the user taps "Anrufen" (showing a connecting
  * state), starts the ringback tone once the call object exists on the
  * server, and switches to the connected view only when a remote
- * participant has actually joined the call. Ended calls show feedback
- * briefly and close themselves. When the call already runs in the room
- * (joining an ongoing call) the ringback is skipped.
+ * participant has actually joined the call. A camera toggle gates the
+ * outgoing video stream and short chimes announce remote participants
+ * joining or leaving. Ended calls show feedback briefly and close
+ * themselves. When the call already runs in the room (joining an ongoing
+ * call) the ringback is skipped.
  */
 class CallWindow : public QWidget
 {
@@ -55,6 +58,13 @@ public:
      *  checked; the mute is applied to the media engine when it starts. */
     void setMicrophoneInitiallyMuted(bool muted);
 
+    /** The room token this window is bound to. The owner panel can use it
+     *  to detect a second call attempt for a room that already has a live
+     *  window: windows close themselves 2.5 s after entering the ended
+     *  state, so a window for a token existing at all means the call in
+     *  that room is still alive on this client. */
+    QString roomToken() const { return _token; }
+
 private:
     enum class State { Connecting, Ringing, InCall, Ended };
     /** Live state of the native media transport, surfaced in the status
@@ -69,6 +79,19 @@ private:
     /** Composes the in-call status line: connection word, media state and
      *  participant count. */
     void refreshInCallStatusLine();
+    /** Actor ids of remote participants currently flagged in-call (self
+     *  excluded). */
+    QSet<QString> remoteInCallActorIds() const;
+    /** Plays the join/leave chime when the remote in-call set changed
+     *  between two participant updates; a no-op outside the in-call state. */
+    void notifyInCallFlagChanges(const QSet<QString> &before);
+    /** Plays a short two-tone chime at low amplitude: rising when a remote
+     *  participant joined, falling when one left. */
+    void playParticipantChime(bool joined);
+    void stopChime();
+    /** Arms the debounced watch that ends the call when every remote
+     *  participant has left (they ended the call). */
+    void startRemoteGoneWatch();
 #ifdef HAVE_GSTREAMER
     /** Creates and starts the media engine once in-call AND the room
      *  session id is known; a no-op otherwise. */
@@ -107,6 +130,9 @@ private:
     QWidget *_tilesArea = nullptr;
     QVBoxLayout *_tilesLayout = nullptr;
     QPushButton *_micButton = nullptr;
+#ifdef HAVE_GSTREAMER
+    QPushButton *_cameraButton = nullptr; //!< camera send toggle (engine builds only)
+#endif
     QPushButton *_hangupButton = nullptr;
     QPushButton *_mediaButton = nullptr;
     QTimer *_durationTimer = nullptr;
@@ -116,6 +142,14 @@ private:
     QIODevice *_ringIo = nullptr;
     QTimer *_ringTimer = nullptr;
     qint64 _ringPhase = 0;
+    QAudioSink *_chimeSink = nullptr;
+    QIODevice *_chimeIo = nullptr;
+    QTimer *_chimeTimer = nullptr;
+    qint64 _chimePhase = 0;
+    bool _chimeJoin = false;
+    bool _mediaRestartAttempted = false; //!< one engine restart after a mid-call error
+    bool _sawRemoteInCall = false;       //!< at least one remote was in-call with us
+    QTimer *_remoteGoneTimer = nullptr;  //!< debounced "every remote left" watch
 };
 
 } // namespace OCC

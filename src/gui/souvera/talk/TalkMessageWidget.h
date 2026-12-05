@@ -20,13 +20,29 @@ public:
 
     void setMessage(const QJsonObject &msg);
 
+    /** Small muted quote above the bubble for messages that reply to a
+     *  message which is present in the rendered batch. */
+    void setReplyContext(const QString &author, const QString &snippet);
+
     [[nodiscard]] qint64 messageId() const { return _messageId; }
+
+signals:
+    /** The user picked "Antworten" in the context menu. */
+    void replyRequested(qint64 messageId);
+    /** The user picked "Löschen" — only emitted for own messages. */
+    void deleteRequested(qint64 messageId);
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    void contextMenuEvent(QContextMenuEvent *event) override;
 
 private:
     void applyBubbleStyle();
+    void showContextMenu(const QPoint &globalPos);
 
     bool _isOwn = false;
     qint64 _messageId = 0;
+    QString _plainText; //!< substituted plain text for the "Kopieren" action
 
     QLabel *_avatarLabel = nullptr;
     QLabel *_nameLabel = nullptr;
@@ -35,7 +51,7 @@ private:
     QWidget *_bubble = nullptr;
     QWidget *_attachmentCard = nullptr;
 
-    void setMessageText(const QString &text);
+    void setMessageText(const QString &text, const QJsonObject &messageParameters);
     void renderAttachment(const QJsonObject &fileParam);
 };
 

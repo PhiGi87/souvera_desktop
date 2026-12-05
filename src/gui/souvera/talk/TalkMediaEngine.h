@@ -47,6 +47,13 @@ public:
     void stop();
     void setMicrophoneEnabled(bool enabled);
 
+    /** Enables/disables the outgoing video stream at runtime: a valve in
+     *  the video send chain drops the buffers when disabled, the encoder
+     *  stalls and the MCU sees a paused track (web parity for the camera
+     *  toggle). The state is also honoured by start() for pipelines built
+     *  after the call, so the toggle can be used before the engine runs. */
+    void setCameraEnabled(bool enabled);
+
 signals:
     void mediaConnected();
     void mediaStopped();
@@ -88,7 +95,14 @@ private:
         QString *routedDevice = nullptr);
     static void onIceCandidateCb(GstElement *webrtcbin, guint mlineIndex,
                                  gchararray candidate, gpointer user_data);
-    static void onIceGatheringStateNotifyCb(GstElement *webrtcbin, gpointer user_data);
+    /** Property notify handlers: this GStreamer (1.22) has no dedicated
+     *  "on-ice-*-state-notify" signals, so the standard GObject
+     *  notify::ice-gathering-state / notify::ice-connection-state signals
+     *  are used. */
+    static void onIceGatheringStateNotifyCb(GObject *object, GParamSpec *pspec,
+                                            gpointer user_data);
+    static void onIceConnectionStateNotifyCb(GObject *object, GParamSpec *pspec,
+                                             gpointer user_data);
     static void onRemoteDescriptionSetCb(GstPromise *promise, gpointer user_data);
     static void onAnswerCreatedCb(GstPromise *promise, gpointer user_data);
     static GstFlowReturn onVideoAppsinkCb(GstAppSink *appsink, gpointer user_data);
@@ -102,6 +116,7 @@ private:
     GstElement *_webrtcbin = nullptr;
     bool _mediaConnected = false;
     bool _micEnabled = true;
+    bool _cameraEnabled = true; //!< camera send gate, applied to the video valve
     bool _awaitingPublisherOffer = false; // requestoffer sent, publisher offer pending
     QHash<QString, GstElement *> _subscribers; // remote sid -> recvonly webrtcbin
     gulong _negotiationHandlerId = 0;

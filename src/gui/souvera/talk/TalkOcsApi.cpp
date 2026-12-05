@@ -27,10 +27,15 @@ QString baseUrlOf(AccountState *state)
     return base;
 }
 
-QByteArray chatBody(const QString &text)
+QByteArray chatBody(const QString &text, qint64 replyTo)
 {
     QUrlQuery body;
     body.addQueryItem(QStringLiteral("message"), text);
+    if (replyTo > 0) {
+        // Reply form field — makes the server mark this message as a reply
+        // to the given message id (web parity).
+        body.addQueryItem(QStringLiteral("replyTo"), QString::number(replyTo));
+    }
     return body.toString(QUrl::FullyEncoded).toUtf8();
 }
 
@@ -193,21 +198,41 @@ void TalkOcsApi::longPollMessages(const QString &token, qint64 lastKnownId)
         {}, true, 45000);
 }
 
-void TalkOcsApi::sendMessage(const QString &token, const QString &text)
+void TalkOcsApi::sendMessage(const QString &token, const QString &text, qint64 replyTo)
 {
     const auto base = baseUrlOf(_accountState);
     if (base.isEmpty()) {
         emit apiError(QStringLiteral("Kein Konto verbunden."));
         return;
     }
-    sendRequest(token, text);
+    sendRequest(token, text, replyTo);
 }
 
-void TalkOcsApi::sendRequest(const QString &token, const QString &text)
+void TalkOcsApi::deleteMessage(const QString &token, qint64 messageId)
+{
+    const auto base = baseUrlOf(_accountState);
+    if (base.isEmpty()) {
+        emit apiError(QStringLiteral("Kein Konto verbunden."));
+        return;
+    }
+    const auto url = base
+        + QStringLiteral("/ocs/v2.php/apps/spreed/api/v1/chat/%1/%2").arg(token).arg(messageId);
+    OcsDavClient::ocsRequest(_accountState, "DELETE", url, {},
+        [this, token, messageId](const QJsonValue &, int) {
+            qCInfo(lcTalkOcsApi) << "Message deleted:" << messageId << "in" << token;
+        },
+        [this](int status, const QString &message) {
+            qCWarning(lcTalkOcsApi) << "deleteMessage failed:" << status << message;
+            emit apiError(message);
+        });
+}
+
+void TalkOcsApi::sendRequest(const QString &token, const QString &text, qint64 replyTo)
 {
     const auto url = baseUrlOf(_accountState) + QStringLiteral("/ocs/v2.php/apps/spreed/api/v1/chat/%1").arg(token);
-    // Talk API contract: form-urlencoded body with the "message" field.
-    OcsDavClient::ocsRequest(_accountState, "POST", url, chatBody(text),
+    // Talk API contract: form-urlencoded body with the "message" field
+    // (plus "replyTo" when this message quotes another one).
+    OcsDavClient::ocsRequest(_accountState, "POST", url, chatBody(text, replyTo),
         [this, token](const QJsonValue &, int) {
             qCInfo(lcTalkOcsApi) << "Message sent to" << token;
             emit messageSent(token);

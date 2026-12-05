@@ -5,6 +5,8 @@
 
 #include "SouveraMainWindow.h"
 
+#include "systray.h"
+
 #include "StatusHeader.h"
 #include "LeftSidebar.h"
 #include "FilesPanel.h"
@@ -188,6 +190,14 @@ void SouveraMainWindow::connectAccount(AccountState *accountState)
     connect(_talkPanel, &TalkPanel::unreadMessagesChanged, this,
             [this](int total) {
         _sidebar->setBadge(_talkTabIndex, total);
+    });
+    // Clicking an OS notification (chat or mail) brings the workspace to
+    // front and opens the Link tab where the news live.
+    connect(Systray::instance(), &QSystemTrayIcon::messageClicked, this, [this]() {
+        showNormal();
+        raise();
+        activateWindow();
+        switchToTab(_talkTabIndex);
     });
 }
 
