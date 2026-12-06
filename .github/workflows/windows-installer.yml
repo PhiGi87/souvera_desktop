@@ -244,18 +244,48 @@ jobs:
               if (-not (Test-Path "$gstBin\gstreamer-1.0-0.dll")) {
                   throw "GStreamer runtime DLLs missing at $gstBin."
               }
-              # Copy GStreamer runtime DLLs next to the exe — but NEVER
-              # overwrite DLLs craft already shipped (zlib1.dll & friends):
-              # a version mismatch would break unrelated app parts.
+              # Copy GStreamer runtime DLLs next to the exe — EXCLUDING the
+              # text-rendering stack (pango/cairo/fontconfig/freetype/...):
+              # the webrtcbin call path needs none of it, and shipping
+              # pangocairo next to craft's older cairo-2.dll produced the
+              # fatal "procedure entry point cairo_ft_font_options_substitute
+              # not found" startup error. Also NEVER overwrite DLLs craft
+              # already shipped: a version mismatch would break unrelated
+              # app parts (unique-name deps like openssl-1_1 coexist fine).
+              $textStack = "pango*", "cairo*", "fontconfig*", "freetype*", "harfbuzz*", "fribidi*", "pixman*"
               Get-ChildItem "$gstBin\*.dll" | ForEach-Object {
-                  if (-not (Test-Path (Join-Path $archive $_.Name))) {
+                  $isTextStack = $false
+                  foreach ($pattern in $textStack) {
+                      if ($_.Name -like $pattern) { $isTextStack = $true; break }
+                  }
+                  if (-not $isTextStack -and -not (Test-Path (Join-Path $archive $_.Name))) {
                       Copy-Item $_.FullName $archive -Force
                   }
               }
+              # Only the plugins the call path actually needs (verified
+              # empirically against the element list in the dev container);
+              # the full set drags in pango/cairo plugins that cannot load.
+              $neededPlugins = @(
+                  "gstapp.dll", "gstaudioconvert.dll", "gstaudioresample.dll",
+                  "gstautodetect.dll", "gstcoreelements.dll", "gstdtls.dll",
+                  "gstnice.dll", "gstopus.dll", "gstopusparse.dll",
+                  "gstrtp.dll", "gstrtpmanager.dll", "gstrtpmanagerbad.dll",
+                  "gstsrtp.dll", "gsttypefindfunctions.dll",
+                  "gstvideoconvertscale.dll", "gstvideoparsersbad.dll",
+                  "gstvideorate.dll", "gstvolume.dll", "gstvpx.dll",
+                  "gstwebrtc.dll"
+              )
               New-Item -ItemType Directory -Force -Path (Join-Path $archive "gstreamer-plugins") | Out-Null
-              Copy-Item "$gstPlugins\*.dll" (Join-Path $archive "gstreamer-plugins") -Force
-              Write-Host "== GStreamer runtime + plugins bundled =="
-              Get-ChildItem (Join-Path $archive "gstreamer-plugins") -Filter *.dll | Measure-Object | ForEach-Object { Write-Host "   plugins: $($_.Count)" }
+              $copied = 0
+              foreach ($plugin in $neededPlugins) {
+                  if (Test-Path (Join-Path $gstPlugins $plugin)) {
+                      Copy-Item (Join-Path $gstPlugins $plugin) (Join-Path $archive "gstreamer-plugins") -Force
+                      $copied++
+                  } else {
+                      throw "Required GStreamer plugin missing: $plugin"
+                  }
+              }
+              Write-Host "== GStreamer runtime + $copied scoped plugins bundled =="
           } else {
               Write-Host "WARNING: GSTREAMER_ROOT not set - native call media will be absent from the installer."
           }
