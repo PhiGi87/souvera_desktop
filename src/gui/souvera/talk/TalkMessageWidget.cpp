@@ -296,7 +296,7 @@ void TalkMessageWidget::renderAttachment(const QJsonObject &fileParam)
     cardLayout->addWidget(openBtn);
 
     _attachmentCard->setStyleSheet(QStringLiteral(
-        "background-color: rgba(128,128,128,40); border-radius: 8px;"));
+        "background-color: rgba(128,128,128,40); border-radius: 10px;"));
     bubbleLayout->addWidget(_attachmentCard);
 }
 
@@ -322,7 +322,7 @@ void TalkMessageWidget::applyBubbleStyle()
     const auto *theme = SouveraTheme::instance();
     if (_isOwn) {
         _bubble->setStyleSheet(QStringLiteral(
-            "background-color: %1; border-radius: 12px;")
+            "background-color: %1; border-radius: 14px;")
             .arg(theme->color(SouveraTheme::Color::Accent).name()));
         _nameLabel->setStyleSheet(QStringLiteral(
             "font-weight: bold; font-size: 12px; color: %1;")
@@ -335,7 +335,7 @@ void TalkMessageWidget::applyBubbleStyle()
             .arg(theme->color(SouveraTheme::Color::OnAccent).name()));
     } else {
         _bubble->setStyleSheet(QStringLiteral(
-            "background-color: %1; border-radius: 12px;")
+            "background-color: %1; border-radius: 14px;")
             .arg(theme->color(SouveraTheme::Color::Surface).name()));
         _nameLabel->setStyleSheet(QStringLiteral(
             "font-weight: bold; font-size: 12px; color: %1;")

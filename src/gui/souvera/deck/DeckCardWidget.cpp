@@ -247,7 +247,7 @@ void DeckCardWidget::renderLabels()
         // Dark text on bright label colors, light text on dark ones.
         const auto isBright = label.color.lightness() > 140;
         chip->setStyleSheet(QStringLiteral(
-            "background-color: %1; color: %2; border-radius: 4px;"
+            "background-color: %1; color: %2; border-radius: 6px;"
             "font-size: 10px; font-weight: bold; padding: 1px 6px;")
             .arg(label.color.name(),
                  isBright ? QStringLiteral("#1c2430") : QStringLiteral("#ffffff")));
@@ -433,12 +433,14 @@ void DeckCardWidget::updateElides()
 void DeckCardWidget::applyTheme()
 {
     const auto *theme = SouveraTheme::instance();
+    // Elevation over hard outlines: cards sit on a soft border and lift via
+    // a gentle background tint + slightly stronger border on hover.
     setStyleSheet(QStringLiteral(
         "DeckCardWidget { background-color: %1; border-radius: %5px; border: 1px solid %2; }"
         "DeckCardWidget:hover { border-color: %3; background-color: %4; }")
         .arg(theme->color(SouveraTheme::Color::Surface).name(),
              theme->color(SouveraTheme::Color::Border).name(),
-             theme->color(SouveraTheme::Color::Accent).name(),
+             theme->color(SouveraTheme::Color::BorderStrong).name(),
              theme->color(SouveraTheme::Color::SurfaceHover).name(),
              QString::number(Metrics::CardRadius)));
 

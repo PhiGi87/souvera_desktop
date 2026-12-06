@@ -106,7 +106,6 @@ MailReaderWindow::MailReaderWindow(AccountState *accountState, const JmapEmail &
 void MailReaderWindow::buildHeader()
 {
     const auto *theme = SouveraTheme::instance();
-    Q_UNUSED(theme)
 
     _subjectLabel->setText(_email.subject.isEmpty()
         ? QStringLiteral("(kein Betreff)") : _email.subject.toHtmlEscaped());
@@ -119,26 +118,30 @@ void MailReaderWindow::buildHeader()
         : QString();
 
     _metaLabel->setText(QStringLiteral(
-        "<b style='color:#cbd5e1;'>Von:</b> %1<br>"
-        "<b style='color:#cbd5e1;'>An:</b> %2<br>"
-        "<b style='color:#cbd5e1;'>Datum:</b> %3")
-        .arg(fromDisplay.toHtmlEscaped(),
+        "<b style='color:%1;'>Von:</b> %2<br>"
+        "<b style='color:%1;'>An:</b> %3<br>"
+        "<b style='color:%1;'>Datum:</b> %4")
+        .arg(theme->color(SouveraTheme::Color::TextSecondary).name(),
+             fromDisplay.toHtmlEscaped(),
              _email.toAddresses.toHtmlEscaped(), dateStr));
 }
 
 void MailReaderWindow::loadBody()
 {
     if (!_accountState || !_accountState->account()) {
-        _bodyView->setMailBody(QStringLiteral("<p style='color:#94a3b8;'>Kein Konto verbunden.</p>"));
+        _bodyView->setMailBody(QStringLiteral("<p style='color:%1;'>Kein Konto verbunden.</p>")
+            .arg(SouveraTheme::instance()->color(SouveraTheme::Color::TextMuted).name()));
         return;
     }
 
-    _bodyView->setMailBody(QStringLiteral("<p style='color:#64748b;'>Nachricht wird geladen\u2026</p>"));
+    _bodyView->setMailBody(QStringLiteral("<p style='color:%1;'>Nachricht wird geladen\u2026</p>")
+        .arg(SouveraTheme::instance()->color(SouveraTheme::Color::TextMuted).name()));
 
     const auto mailPassword = MailLoginFlow::cachedPassword(_accountState);
     if (mailPassword.isEmpty()) {
-        _bodyView->setMailBody(QStringLiteral("<p style='color:#ef4444;'>Mail-Anmeldedaten nicht verf\u00FCgbar. "
-                                              "Bitte das Mail-Panel einmal \u00F6ffnen und erneut versuchen.</p>"));
+        _bodyView->setMailBody(QStringLiteral("<p style='color:%1;'>Mail-Anmeldedaten nicht verf\u00FCgbar. "
+                                              "Bitte das Mail-Panel einmal \u00F6ffnen und erneut versuchen.</p>")
+            .arg(SouveraTheme::instance()->color(SouveraTheme::Color::Danger).name()));
         return;
     }
 
@@ -174,11 +177,12 @@ void MailReaderWindow::loadBody()
                          QString::fromUtf8(QUrl::toPercentEncoding(att.fileName)),
                          att.fileName.toHtmlEscaped(), accent);
             }
+            const auto border = theme->color(SouveraTheme::Color::Border).name();
             html += QStringLiteral(
-                "<hr style='border:none; border-top:1px solid #22304a;' />"
+                "<hr style='border:none; border-top:1px solid %2;' />"
                 "<p style='color:%1; font-size:12px;'><b>Anh\u00E4nge:</b></p>"
                 "<p style='line-height:2;'>%2</p>")
-                .arg(muted, chips.join(QStringLiteral("&nbsp;&nbsp;")));
+                .arg(muted, chips.join(QStringLiteral("&nbsp;&nbsp;")), border);
         }
 
         if (!html.isEmpty()) {
@@ -187,8 +191,9 @@ void MailReaderWindow::loadBody()
     });
 
     connect(_client, &JmapClient::sessionError, this, [this](const QString &error) {
-        _bodyView->setMailBody(QStringLiteral("<p style='color:#ef4444;'>%1</p>")
-            .arg(error.toHtmlEscaped()));
+        _bodyView->setMailBody(QStringLiteral("<p style='color:%1;'>%2</p>")
+            .arg(SouveraTheme::instance()->color(SouveraTheme::Color::Danger).name(),
+                 error.toHtmlEscaped()));
     });
 
     connect(_client, &JmapClient::attachmentDownloaded, this, [this](const QString &, const QString &localPath) {

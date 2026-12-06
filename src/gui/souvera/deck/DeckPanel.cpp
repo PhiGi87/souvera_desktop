@@ -225,19 +225,19 @@ void DeckColumnWidget::applyColumnTheme()
     // replaces the app stylesheet for this subtree, so every style the column
     // relies on must be restated here.
     setStyleSheet(QStringLiteral(
-        "QFrame#DeckColumnFrame { background-color: %1; border-radius: 10px; border: 1px solid %2;"
+        "QFrame#DeckColumnFrame { background-color: %1; border-radius: 12px; border: 1px solid %2;"
         "  border-top: 3px solid %8; }"
         "QWidget#DeckColumnHeader { background: transparent; border: none;"
-        "  border-bottom: 2px solid %3; }"
+        "  border-bottom: 1px solid %3; }"
         "QLabel#DeckColumnTitle { color: %4; background: transparent; font-weight: 600; }"
         "QLabel#DeckColumnCount { color: %5; background: %6; }"
         "QPushButton#DeckColumnAddBtn { background: transparent;"
-        "  border: 1px solid %2; border-radius: 6px; color: %5; font-size: 13px; }"
+        "  border: 1px solid %2; border-radius: 8px; color: %5; font-size: 13px; }"
         "QPushButton#DeckColumnAddBtn:hover { background: %6; border-color: %7; }"
         "QPushButton#DeckInlineAddBtn { background: transparent; border: none;"
-        "  border-radius: 6px; color: %5; text-align: left; padding: 4px 8px; }"
+        "  border-radius: 8px; color: %5; text-align: left; padding: 4px 8px; }"
         "QPushButton#DeckInlineAddBtn:hover { background: %6; }"
-        "QLineEdit#DeckInlineAddEdit { background: %9; border: 1px solid %2; border-radius: 8px;"
+        "QLineEdit#DeckInlineAddEdit { background: %9; border: 1px solid %2; border-radius: 10px;"
         "  color: %4; padding: 4px 8px; selection-background-color: %7; selection-color: %4; }"
         "QLineEdit#DeckInlineAddEdit:focus { border-color: %7; }")
         .arg(bg, border, borderStrong, textPrimary, textMuted, surfaceHover, accent, topBorder, surface));
@@ -554,9 +554,11 @@ void DeckPanel::setStatus(const QString &message, bool isError)
 {
     if (!_statusLabel) return;
     _statusLabel->setText(message);
+    const auto *theme = SouveraTheme::instance();
     _statusLabel->setStyleSheet(QStringLiteral(
         "color: %1; padding: 0 8px; font-size: 11px; background: transparent;")
-        .arg(isError ? QStringLiteral("#ef4444") : QStringLiteral("#64748b")));
+        .arg(isError ? theme->color(SouveraTheme::Color::Danger).name()
+                     : theme->color(SouveraTheme::Color::TextMuted).name()));
 }
 
 void DeckPanel::loadBoards()
@@ -608,13 +610,9 @@ void DeckPanel::setupUi()
     _boardsButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
     _boardsButton->setMinimumWidth(180);
     _boardsButton->setPopupMode(QToolButton::InstantPopup);
-    _boardsButton->setStyleSheet(QStringLiteral(
-        "QToolButton#DeckBoardsButton { background: %1; border: 1px solid %2;"
-        "  border-radius: 8px; padding: 6px 14px; font-weight: 600; font-size: 13px; }"
-        "QToolButton#DeckBoardsButton:hover { border-color: %3; }")
-        .arg(SouveraTheme::instance()->color(SouveraTheme::Color::Surface).name(),
-             SouveraTheme::instance()->color(SouveraTheme::Color::Border).name(),
-             SouveraTheme::instance()->color(SouveraTheme::Color::Accent).name()));
+    // Colors are applied in applyHeaderTheme(), which also runs on
+    // themeChanged — a stylesheet set here once would go stale after a
+    // theme toggle (dark-on-dark text in the light theme).
     _boardsButton->setMenu(buildBoardsMenu());
     toolbarLayout->addWidget(_boardsButton);
 
@@ -840,16 +838,23 @@ void DeckPanel::applyHeaderTheme()
     const auto accent = theme->color(SouveraTheme::Color::Accent).name();
     const auto onAccent = theme->color(SouveraTheme::Color::OnAccent).name();
 
+    _boardsButton->setStyleSheet(QStringLiteral(
+        "QToolButton#DeckBoardsButton { background: %1; border: 1px solid %2;"
+        "  border-radius: 10px; padding: 7px 14px; font-weight: 600; font-size: 13px;"
+        "  color: %4; }"
+        "QToolButton#DeckBoardsButton:hover { border-color: %3; }")
+        .arg(surface, border, accent, textPrimary));
+
     _viewSwitch->setStyleSheet(QStringLiteral(
-        "QWidget#DeckViewSwitch { background: %1; border: 1px solid %2; border-radius: 8px; }"
+        "QWidget#DeckViewSwitch { background: %1; border: 1px solid %2; border-radius: 10px; }"
         "QPushButton#DeckViewSwitchBtn { background: transparent; border: none;"
-        "  border-radius: 8px; color: %3; padding: 4px 14px; font-weight: 600; font-size: 12px; }"
+        "  border-radius: 10px; color: %3; padding: 4px 14px; font-weight: 600; font-size: 12px; }"
         "QPushButton#DeckViewSwitchBtn:hover:!checked { background: %4; }"
         "QPushButton#DeckViewSwitchBtn:checked { background: %5; color: %6; }")
         .arg(surface, border, textSecondary, surfaceHover, accent, onAccent));
 
     const auto editStyle = QStringLiteral(
-        "QLineEdit { background: %1; border: 1px solid %2; border-radius: 8px;"
+        "QLineEdit { background: %1; border: 1px solid %2; border-radius: 10px;"
         "  padding: 6px 10px; color: %3; selection-background-color: %4; selection-color: %5; }"
         "QLineEdit:focus { border-color: %4; }")
         .arg(surface, border, textPrimary, accent, onAccent);

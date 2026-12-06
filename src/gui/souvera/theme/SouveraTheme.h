@@ -46,7 +46,9 @@ public:
         AccentPressed,
         OnAccent,
         Danger,
+        DangerHover,
         Success,
+        SuccessHover,
         Warning,
     };
 

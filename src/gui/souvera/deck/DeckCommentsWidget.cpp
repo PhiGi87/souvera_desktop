@@ -122,7 +122,8 @@ void DeckCommentsWidget::rebuildList(const QVector<DeckComment> &comments)
 
     if (comments.isEmpty()) {
         auto *empty = new QLabel(QStringLiteral("Noch keine Kommentare."), _listContainer);
-        empty->setStyleSheet(QStringLiteral("color: rgba(128,128,128,160);"));
+        empty->setStyleSheet(QStringLiteral("color: %1;")
+            .arg(SouveraTheme::instance()->color(SouveraTheme::Color::TextMuted).name()));
         _listLayout->addWidget(empty);
     }
 
@@ -152,17 +153,17 @@ void DeckCommentsWidget::rebuildList(const QVector<DeckComment> &comments)
             comment.creationDateTime.isValid()
                 ? comment.creationDateTime.toLocalTime().toString(QStringLiteral("dd.MM. HH:mm"))
                 : QString()), bubble);
-        meta->setStyleSheet(QStringLiteral("font-size: 10px; color: %1; background: transparent;")
+        meta->setStyleSheet(QStringLiteral("font-size: 11px; color: %1; background: transparent;")
             .arg(theme->color(SouveraTheme::Color::TextMuted).name()));
         auto *text = new QLabel(comment.message, bubble);
         text->setWordWrap(true);
         text->setTextFormat(Qt::PlainText);
-        text->setStyleSheet(QStringLiteral("font-size: 12px; color: %1; background: transparent;")
+        text->setStyleSheet(QStringLiteral("font-size: 13px; color: %1; background: transparent;")
             .arg(theme->color(SouveraTheme::Color::TextPrimary).name()));
         bubbleLayout->addWidget(meta);
         bubbleLayout->addWidget(text);
         bubble->setStyleSheet(QStringLiteral(
-            "background-color: %1; border-radius: 8px;")
+            "background-color: %1; border-radius: 10px;")
             .arg(theme->color(SouveraTheme::Color::SurfaceHover).name()));
         rowLayout->addWidget(bubble, 1);
 

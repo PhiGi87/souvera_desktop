@@ -886,7 +886,7 @@ void CallWindow::updateTileRendering()
 
         tile->setStyleSheet(QStringLiteral(
             "QFrame#CallTile { background: %1; border: 1px solid %2;"
-            " border-radius: 10px; }"
+            " border-radius: 12px; }"
             "QLabel#CallAvatar { background: %3; color: %4; border-radius: 20px;"
             " font-weight: 600; font-size: 16px; }"
             "QLabel#CallTileName { color: %4; font-size: 13px; font-weight: 500; }")

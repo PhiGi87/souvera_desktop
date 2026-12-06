@@ -5,6 +5,8 @@
  * Souvera Design System — tokenized stylesheet.
  * Tokens are substituted by SouveraTheme at runtime (dark + light).
  * Grid: 8dp / 12dp / 16dp / 24dp
+ * Geometry: cards 12px, controls 10px, pills and avatar circles stay round.
+ * Elevation: soft borders + layered surfaces instead of hard outlines.
  */
 
 /* ==========================================================================
@@ -26,14 +28,16 @@ QWidget#ContentArea QLabel {
     background: transparent;
 }
 
-QWidget#ContentArea QCheckBox,
-QWidget#ContentArea QRadioButton {
+/* ---- Global fallbacks so un-styled widgets look modern too ---- */
+
+QCheckBox,
+QRadioButton {
     color: @textPrimary@;
     background: transparent;
     spacing: 8px;
 }
 
-QWidget#ContentArea QCheckBox::indicator {
+QCheckBox::indicator {
     width: 16px;
     height: 16px;
     border: 1px solid @borderStrong@;
@@ -41,79 +45,253 @@ QWidget#ContentArea QCheckBox::indicator {
     background: @surface@;
 }
 
-QWidget#ContentArea QCheckBox::indicator:hover {
+QCheckBox::indicator:hover {
     border-color: @accent@;
 }
 
-QWidget#ContentArea QCheckBox::indicator:checked {
+QCheckBox::indicator:checked {
     background: @accent@;
     border-color: @accent@;
     image: url(:/souvera/icons/check.svg);
 }
 
-QWidget#ContentArea QCheckBox::indicator:disabled {
+QCheckBox::indicator:disabled {
     background: transparent;
     border-color: @border@;
 }
 
-QWidget#ContentArea QGroupBox {
+QGroupBox {
     color: @textPrimary@;
     border: 1px solid @border@;
-    border-radius: 8px;
+    border-radius: 10px;
     margin-top: 10px;
     padding-top: 8px;
+    font-weight: 600;
 }
 
-QWidget#ContentArea QGroupBox::title {
+QGroupBox::title {
     subcontrol-origin: margin;
     left: 10px;
     padding: 0 4px;
     color: @textSecondary@;
 }
 
-QWidget#ContentArea QLineEdit,
-QWidget#ContentArea QSpinBox {
+/* Inputs: 36px rhythm (20px content + 14px padding + 2px border),
+   10px radius, accent focus border. */
+QLineEdit {
     background-color: @surface@;
     color: @textPrimary@;
     border: 1px solid @border@;
-    border-radius: 6px;
-    padding: 5px 8px;
+    border-radius: 10px;
+    padding: 7px 12px;
+    min-height: 20px;
+    font-size: 13px;
     selection-background-color: @accent@;
     selection-color: @onAccent@;
+}
+
+QLineEdit:hover:!focus {
+    border-color: @borderStrong@;
+}
+
+QLineEdit:focus {
+    border: 2px solid @accent@;
+    outline: none;
+}
+
+QLineEdit:disabled {
+    background: @surfaceHover@;
+    color: @textDisabled@;
+    border-color: @border@;
+}
+
+QSpinBox,
+QDoubleSpinBox,
+QDateEdit,
+QTimeEdit {
+    background-color: @surface@;
+    color: @textPrimary@;
+    border: 1px solid @border@;
+    border-radius: 10px;
+    padding: 6px 10px;
+    min-height: 20px;
+    selection-background-color: @accent@;
+    selection-color: @onAccent@;
+}
+
+QSpinBox:hover:!focus,
+QDoubleSpinBox:hover:!focus,
+QDateEdit:hover:!focus,
+QTimeEdit:hover:!focus {
+    border-color: @borderStrong@;
+}
+
+QSpinBox:focus,
+QDoubleSpinBox:focus,
+QDateEdit:focus,
+QTimeEdit:focus {
+    border: 2px solid @accent@;
+    outline: none;
 }
 
 /* Document-style editors (e.g. Notes) must follow the theme as well. */
-QWidget#ContentArea QTextEdit,
-QWidget#ContentArea QPlainTextEdit {
+QTextEdit,
+QPlainTextEdit {
     background-color: @surface@;
     color: @textPrimary@;
     border: 1px solid @border@;
-    border-radius: 8px;
-    padding: 6px;
+    border-radius: 10px;
+    padding: 6px 8px;
+    font-size: 13px;
     selection-background-color: @accent@;
     selection-color: @onAccent@;
 }
 
-QWidget#ContentArea QComboBox {
+/* Ghost buttons: transparent fill, soft border, hover tint, accent press. */
+QPushButton {
+    background-color: transparent;
+    color: @textSecondary@;
+    border: 1px solid @borderStrong@;
+    border-radius: 10px;
+    padding: 7px 16px;
+    min-height: 20px;
+    font-size: 13px;
+    font-weight: 500;
+}
+
+QPushButton:hover {
+    background-color: @overlayHoverStrong@;
+    color: @textPrimary@;
+}
+
+QPushButton:pressed {
+    background-color: @accentOverlay@;
+    color: @textPrimary@;
+    border-color: @accent@;
+}
+
+QPushButton:focus {
+    border-color: @accent@;
+    outline: none;
+}
+
+QPushButton:disabled {
+    color: @textDisabled@;
+    border-color: @border@;
+    background-color: transparent;
+}
+
+/* Minimal ghost styling for tool buttons outside named panels. */
+QToolButton {
+    background-color: transparent;
+    color: @textSecondary@;
+    border: none;
+    border-radius: 8px;
+    padding: 4px 8px;
+}
+
+QToolButton:hover {
+    background-color: @overlayHoverStrong@;
+    color: @textPrimary@;
+}
+
+QToolButton:pressed,
+QToolButton:checked {
+    background-color: @accentOverlay@;
+    color: @textPrimary@;
+}
+
+QComboBox {
+    background-color: @surface@;
+    color: @textPrimary@;
+    border: 1px solid @border@;
+    border-radius: 10px;
+    padding: 6px 12px;
+    min-height: 20px;
+    font-size: 13px;
+}
+
+QComboBox:hover:!focus {
+    border-color: @borderStrong@;
+}
+
+QComboBox:focus {
+    border: 2px solid @accent@;
+    outline: none;
+}
+
+QComboBox:disabled {
+    background-color: @surfaceHover@;
+    color: @textDisabled@;
+    border-color: @border@;
+}
+
+QComboBox::drop-down {
+    border: none;
+    width: 24px;
+}
+
+QComboBox::down-arrow {
+    image: none;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid @textMuted@;
+    margin-right: 10px;
+}
+
+QComboBox QAbstractItemView {
     background-color: @surface@;
     color: @textPrimary@;
     border: 1px solid @borderStrong@;
-    border-radius: 6px;
-    padding: 5px 8px;
+    border-radius: 8px;
+    selection-background-color: @accentOverlayHover@;
+    selection-color: @textPrimary@;
+    outline: none;
+}
+
+/* Item views: transparent over themed backgrounds, accent-tinted selection. */
+QListView,
+QTreeView,
+QListWidget,
+QTreeWidget {
+    background-color: transparent;
+    color: @textPrimary@;
+    border: none;
+    outline: none;
+}
+
+QListView::item:selected,
+QTreeView::item:selected,
+QListWidget::item:selected,
+QTreeWidget::item:selected {
+    background: @accentOverlay@;
+    color: @textPrimary@;
+}
+
+QListView::item:hover:!selected,
+QTreeView::item:hover:!selected,
+QListWidget::item:hover:!selected,
+QTreeWidget::item:hover:!selected {
+    background: @overlayHover@;
+}
+
+QScrollArea {
+    border: none;
+    background: transparent;
 }
 
 /* Combobox focus: themed accent instead of the native white focus frame */
 QWidget#ContentArea QComboBox:focus,
 QComboBox#AudioDeviceCombo:focus,
 QComboBox#MailSendAsCombo:focus {
-    border: 1px solid @accent@;
+    border: 2px solid @accent@;
     outline: none;
 }
 
 /* Dropdown popups live OUTSIDE the widget hierarchy (top-level popup) —
    style them via Qt's internal object name, not via ancestor selectors.
    Keep the view frame-less (the popup container behind it would show as
-   white bars otherwise). */
+   white bars otherwise). Items get inset rounded highlights. */
 QListView#qt_combobox_popup {
     background-color: @surface@;
     color: @textPrimary@;
@@ -125,9 +303,9 @@ QListView#qt_combobox_popup {
 
 QListView#qt_combobox_popup::item {
     min-height: 28px;
-    padding: 6px 12px;
-    margin: 0px;
-    border-radius: 0px;
+    padding: 5px 12px;
+    margin: 1px 2px;
+    border-radius: 8px;
     color: @textPrimary@;
 }
 
@@ -143,7 +321,7 @@ QListView#qt_combobox_popup::item:selected {
 /* Chevron drop-down indicator for content-area comboboxes */
 QWidget#ContentArea QComboBox::drop-down {
     border: none;
-    width: 22px;
+    width: 24px;
 }
 
 QWidget#ContentArea QComboBox::down-arrow {
@@ -156,7 +334,7 @@ QWidget#ContentArea QComboBox::down-arrow {
 
 QComboBox#AudioDeviceCombo::drop-down {
     border: none;
-    width: 22px;
+    width: 24px;
 }
 
 QComboBox#AudioDeviceCombo::down-arrow {
@@ -167,12 +345,17 @@ QComboBox#AudioDeviceCombo::down-arrow {
     margin-right: 8px;
 }
 
-QWidget#ContentArea QComboBox QAbstractItemView {
-    background-color: @surface@;
-    color: @textPrimary@;
-    border: 1px solid @borderStrong@;
-    selection-background-color: @accentOverlayHover@;
-    selection-color: @textPrimary@;
+QComboBox#MailSendAsCombo::drop-down {
+    border: none;
+    width: 24px;
+}
+
+QComboBox#MailSendAsCombo::down-arrow {
+    image: none;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid @textMuted@;
+    margin-right: 6px;
 }
 
 /* ==========================================================================
@@ -188,11 +371,12 @@ QWidget#ContentArea QComboBox QAbstractItemView {
     background: transparent;
     border: none;
     border-left: 3px solid transparent;
+    border-radius: 8px;
     color: @textMuted@;
     min-width: 72px;
     min-height: 56px;
     padding: 0;
-    font-size: 10px;
+    font-size: 11px;
 }
 
 #LeftSidebar QPushButton#SidebarButton:hover {
@@ -215,7 +399,7 @@ QLabel#SidebarIcon {
 }
 
 QLabel#SidebarText {
-    font-size: 9px;
+    font-size: 10px;
     color: inherit;
     background: transparent;
 }
@@ -283,7 +467,7 @@ QLabel#SidebarText {
     color: @textMuted@;
     background: transparent;
     border: none;
-    border-radius: 6px;
+    border-radius: 8px;
     padding: 4px 8px;
 }
 
@@ -305,7 +489,7 @@ QLabel#SidebarText {
 QLabel#MailToolbarTitle {
     color: @textPrimary@;
     font-size: 15px;
-    font-weight: 600;
+    font-weight: 700;
 }
 
 QLabel#MailSendAsLabel {
@@ -313,13 +497,15 @@ QLabel#MailSendAsLabel {
     font-size: 12px;
 }
 
+/* Primary action: flat accent fill, 36px rhythm, 10px radius. */
 QPushButton#MailComposeBtn {
-    background: @accentGradient@;
+    background-color: @accent@;
     color: @onAccent@;
     border: none;
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 7px 16px;
-    font-size: 12px;
+    min-height: 20px;
+    font-size: 13px;
     font-weight: 600;
 }
 
@@ -337,18 +523,18 @@ QPushButton#MailRefreshBtn {
     background: transparent;
     color: @textSecondary@;
     border: 1px solid @borderStrong@;
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 7px 14px;
-    font-size: 12px;
+    min-height: 20px;
+    font-size: 13px;
     font-weight: 500;
 }
 
 QPushButton#MailReplyBtn:hover,
 QPushButton#MailDeleteBtn:hover,
 QPushButton#MailRefreshBtn:hover {
-    background: @surface@;
+    background: @overlayHoverStrong@;
     color: @textPrimary@;
-    border-color: @borderStrong@;
 }
 
 QPushButton#MailReplyBtn:disabled,
@@ -369,41 +555,32 @@ QLabel#MailStatusLabel {
 QLineEdit#MailSearchEdit {
     background-color: @surface@;
     color: @textPrimary@;
-    border: 1px solid @borderStrong@;
-    border-radius: 8px;
-    padding: 6px 12px;
-    font-size: 12px;
-    min-height: 16px;
+    border: 1px solid @border@;
+    border-radius: 10px;
+    padding: 7px 12px;
+    font-size: 13px;
+    min-height: 18px;
+}
+
+QLineEdit#MailSearchEdit:hover:!focus {
+    border-color: @borderStrong@;
 }
 
 QLineEdit#MailSearchEdit:focus {
-    border: 1px solid @accent@;
+    border: 2px solid @accent@;
 }
 
 QComboBox#MailSendAsCombo {
     background-color: @surface@;
     color: @textPrimary@;
-    border: 1px solid @borderStrong@;
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
-    min-height: 30px;
+    border: 1px solid @border@;
+    border-radius: 10px;
+    padding: 6px 12px;
+    font-size: 13px;
+    min-height: 20px;
 }
 
-QComboBox#MailSendAsCombo::drop-down {
-    border: none;
-    width: 22px;
-}
-
-QComboBox#MailSendAsCombo::down-arrow {
-    image: none;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid @textMuted@;
-    margin-right: 6px;
-}
-
-QComboBox#MailSendAsCombo:hover {
+QComboBox#MailSendAsCombo:hover:!focus {
     border-color: @borderStrong@;
 }
 
@@ -411,7 +588,7 @@ QComboBox#MailSendAsCombo QAbstractItemView {
     background-color: @surface@;
     color: @textPrimary@;
     border: 1px solid @borderStrong@;
-    border-radius: 6px;
+    border-radius: 8px;
     selection-background-color: @accentOverlayHover@;
     selection-color: @textPrimary@;
     outline: none;
@@ -442,13 +619,13 @@ QSplitter#MailSplitter::handle {
 
 #MailFolderView::item {
     height: 30px;
-    border-radius: 6px;
+    border-radius: 8px;
     margin: 1px 6px 1px 4px;
     padding-left: 4px;
 }
 
 #MailFolderView::item:selected {
-    background: @accentOverlayHover@;
+    background: @accentOverlay@;
     color: @accent@;
 }
 
@@ -484,7 +661,7 @@ QSplitter#MailSplitter::handle {
 
 #MailMessageView::item {
     padding: 10px 14px;
-    border-radius: 6px;
+    border-radius: 8px;
     margin: 1px 6px;
     border-bottom: 1px solid @overlayHover@;
 }
@@ -521,7 +698,7 @@ QSplitter#MailSplitter::handle {
     color: @textPrimary@;
     font-size: 13px;
     border: 1px solid @border@;
-    border-radius: 8px;
+    border-radius: 10px;
     outline: none;
     alternate-background-color: @overlayHover@;
 }
@@ -577,9 +754,10 @@ QLabel#FilesHeaderLabel {
     color: @accent@;
     background: transparent;
     border: 1px solid @borderStrong@;
-    border-radius: 8px;
-    padding: 6px 14px;
-    font-size: 12px;
+    border-radius: 10px;
+    padding: 7px 16px;
+    min-height: 20px;
+    font-size: 13px;
     font-weight: 500;
 }
 
@@ -591,7 +769,7 @@ QLabel#FilesHeaderLabel {
 
 #FilesPanel QLabel#EmptyLabel,
 #SettingsPanel QLabel#EmptyLabel {
-    color: @textDisabled@;
+    color: @textMuted@;
     font-size: 14px;
     padding: 48px 0;
 }
@@ -599,7 +777,7 @@ QLabel#FilesHeaderLabel {
 #FolderRow {
     background: @background@;
     border: 1px solid @border@;
-    border-radius: 10px;
+    border-radius: 12px;
     min-height: 60px;
 }
 
@@ -643,19 +821,19 @@ QProgressBar#AudioLevelBar::chunk {
 QComboBox#AudioDeviceCombo {
     background-color: @surface@;
     color: @textPrimary@;
-    border: 1px solid @borderStrong@;
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
-    min-height: 30px;
+    border: 1px solid @border@;
+    border-radius: 10px;
+    padding: 6px 12px;
+    font-size: 13px;
+    min-height: 20px;
 }
 
-QComboBox#AudioDeviceCombo:hover {
+QComboBox#AudioDeviceCombo:hover:!focus {
     border-color: @borderStrong@;
 }
 
 QComboBox#AudioDeviceCombo:focus {
-    border: 1px solid @accent@;
+    border: 2px solid @accent@;
 }
 
 
@@ -672,44 +850,53 @@ QComboBox#AudioDeviceCombo:focus {
 QLabel#PanelTitle {
     color: @textPrimary@;
     font-size: 15px;
-    font-weight: 600;
+    font-weight: 700;
 }
 
 QPushButton#PanelPrimaryBtn {
-    background: @accentGradient@;
+    background-color: @accent@;
     color: @onAccent@;
     border: none;
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 7px 16px;
-    font-size: 12px;
+    min-height: 20px;
+    font-size: 13px;
     font-weight: 600;
 }
 
 QPushButton#PanelPrimaryBtn:hover {
-    background: @accentHover@;
+    background-color: @accentHover@;
 }
 
 QPushButton#PanelPrimaryBtn:pressed {
-    background: @accentPressed@;
+    background-color: @accentPressed@;
 }
 
 QPushButton#PanelSecondaryBtn {
     background: transparent;
     color: @textSecondary@;
     border: 1px solid @borderStrong@;
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 7px 14px;
-    font-size: 12px;
+    min-height: 20px;
+    font-size: 13px;
+    font-weight: 500;
 }
 
 QPushButton#PanelSecondaryBtn:hover {
-    background: @surface@;
+    background: @overlayHoverStrong@;
     color: @textPrimary@;
+}
+
+QPushButton#PanelSecondaryBtn:pressed {
+    background: @accentOverlay@;
+    border-color: @accent@;
 }
 
 QLabel#PanelPlaceholder {
     color: @textMuted@;
     font-size: 15px;
+    padding: 32px 0;
 }
 
 QScrollArea#PanelScroll {
@@ -733,8 +920,12 @@ QLineEdit#TalkMessageInput {
     font-size: 13px;
 }
 
+QLineEdit#TalkMessageInput:hover:!focus {
+    border-color: @accent@;
+}
+
 QLineEdit#TalkMessageInput:focus {
-    border: 1px solid @accent@;
+    border: 2px solid @accent@;
 }
 
 /* ---- Deck ---- */
@@ -754,7 +945,7 @@ QLabel#SettingsCardTitle {
 QLabel#DeckColumnCount {
     color: @textSecondary@;
     background: @surfaceHover@;
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 1px 7px;
     font-size: 11px;
     font-weight: 600;
@@ -762,7 +953,7 @@ QLabel#DeckColumnCount {
 
 QWidget#DeckColumnHeader {
     background: transparent;
-    border-bottom: 2px solid @borderStrong@;
+    border-bottom: 1px solid @borderStrong@;
     padding: 2px 4px;
 }
 
@@ -812,7 +1003,7 @@ QWidget#CallTilesArea {
 QFrame#CallTile {
     background: @surface@;
     border: 1px solid @border@;
-    border-radius: 10px;
+    border-radius: 12px;
 }
 
 QFrame#CallTile:hover {
@@ -857,11 +1048,11 @@ QPushButton#CallHangupButton {
 }
 
 QPushButton#CallHangupButton:hover {
-    background: @accentPressed@;
+    background: @dangerHover@;
 }
 
 QPushButton#CallHangupButton:pressed {
-    background: @danger@;
+    background: @dangerHover@;
 }
 
 /* ---- Incoming call dialog ---- */
@@ -884,8 +1075,11 @@ QPushButton#IncomingAcceptButton {
 }
 
 QPushButton#IncomingAcceptButton:hover {
-    background: @success@;
-    border: 2px solid @textPrimary@;
+    background: @successHover@;
+}
+
+QPushButton#IncomingAcceptButton:pressed {
+    background: @successHover@;
 }
 
 QPushButton#IncomingDeclineButton {
@@ -895,20 +1089,19 @@ QPushButton#IncomingDeclineButton {
 }
 
 QPushButton#IncomingDeclineButton:hover {
-    background: @danger@;
-    border: 2px solid @textPrimary@;
+    background: @dangerHover@;
 }
 
-QWidget#DeckColumnsArea {
-    background-color: @contentBackground@;
+QPushButton#IncomingDeclineButton:pressed {
+    background: @dangerHover@;
 }
 
 QToolButton#DeckBoardsButton,
 QToolButton#DeckFilterButton {
     background: @surface@;
     border: 1px solid @border@;
-    border-radius: 8px;
-    padding: 6px 14px;
+    border-radius: 10px;
+    padding: 7px 14px;
     font-weight: 600;
     font-size: 13px;
     color: @textPrimary@;
@@ -925,7 +1118,7 @@ QToolButton#DeckColumnMenuBtn {
     color: @textMuted@;
     background: transparent;
     border: 1px solid @border@;
-    border-radius: 6px;
+    border-radius: 8px;
 }
 
 QPushButton#DeckColumnAddBtn:hover,
@@ -965,7 +1158,7 @@ QLabel#DeckCardDescription {
 
 #SettingsNav::item {
     padding: 8px 12px;
-    border-radius: 6px;
+    border-radius: 8px;
     margin: 2px 4px;
     color: @textSecondary@;
     font-size: 13px;
@@ -995,13 +1188,13 @@ QMenu {
     background-color: @surface@;
     color: @textPrimary@;
     border: 1px solid @borderStrong@;
-    border-radius: 8px;
-    padding: 4px;
+    border-radius: 10px;
+    padding: 6px;
 }
 
 QMenu::item {
-    padding: 6px 16px;
-    border-radius: 4px;
+    padding: 7px 16px;
+    border-radius: 6px;
     margin: 1px 2px;
     color: @textPrimary@;
 }
@@ -1011,9 +1204,13 @@ QMenu::item:selected {
     color: @textPrimary@;
 }
 
+QMenu::item:disabled {
+    color: @textDisabled@;
+}
+
 QMenu::separator {
     height: 1px;
-    background: @border@;
+    background: @overlayHoverStrong@;
     margin: 4px 8px;
 }
 
@@ -1021,28 +1218,28 @@ QToolTip {
     background: @surface@;
     color: @textPrimary@;
     border: 1px solid @borderStrong@;
-    border-radius: 6px;
-    padding: 8px 12px;
+    border-radius: 8px;
+    padding: 6px 10px;
     font-size: 12px;
 }
 
-/* ---- Scrollbars ---- */
+/* ---- Scrollbars: slim overlay-style pills ---- */
 
 QScrollBar:vertical {
     background: transparent;
-    width: 6px;
+    width: 10px;
     margin: 0;
     border: none;
 }
 
 QScrollBar::handle:vertical {
-    background: @borderStrong@;
-    border-radius: 3px;
-    min-height: 30px;
+    background: @scrollThumb@;
+    border-radius: 5px;
+    min-height: 40px;
 }
 
 QScrollBar::handle:vertical:hover {
-    background: @textMuted@;
+    background: @scrollThumbHover@;
 }
 
 QScrollBar::add-line:vertical,
@@ -1058,19 +1255,19 @@ QScrollBar::sub-page:vertical {
 
 QScrollBar:horizontal {
     background: transparent;
-    height: 6px;
+    height: 10px;
     margin: 0;
     border: none;
 }
 
 QScrollBar::handle:horizontal {
-    background: @borderStrong@;
-    border-radius: 3px;
-    min-width: 30px;
+    background: @scrollThumb@;
+    border-radius: 5px;
+    min-width: 40px;
 }
 
 QScrollBar::handle:horizontal:hover {
-    background: @textMuted@;
+    background: @scrollThumbHover@;
 }
 
 QScrollBar::add-line:horizontal,

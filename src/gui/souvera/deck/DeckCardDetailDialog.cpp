@@ -107,7 +107,7 @@ void DeckCardDetailDialog::buildUi()
     _descriptionView->setOpenExternalLinks(true);
     _descriptionView->setMarkdown(_card.description);
     _descriptionView->setStyleSheet(QStringLiteral(
-        "QTextBrowser { background: %1; border: 1px solid %2; border-radius: 8px; padding: 8px; }")
+        "QTextBrowser { background: %1; border: 1px solid %2; border-radius: 10px; padding: 8px; }")
         .arg(SouveraTheme::instance()->color(SouveraTheme::Color::Surface).name(),
              SouveraTheme::instance()->color(SouveraTheme::Color::Border).name()));
     _descriptionView->setMinimumHeight(120);
@@ -153,7 +153,9 @@ void DeckCardDetailDialog::buildUi()
             btn->setFixedSize(22, 22);
             btn->setStyleSheet(QStringLiteral(
                 "QPushButton { background: #%1; border: 2px solid transparent; border-radius: 11px; }"
-                "QPushButton:hover { border-color: #ffffff; }").arg(hex));
+                "QPushButton:hover { border-color: %2; }")
+                .arg(hex,
+                     SouveraTheme::instance()->color(SouveraTheme::Color::TextPrimary).name()));
             connect(btn, &QPushButton::clicked, this, [this, hex]() {
                 applyColor(QString::fromLatin1(hex));
             });
@@ -224,7 +226,7 @@ void DeckCardDetailDialog::buildUi()
     _attachmentList = new QListWidget(rightWidget);
     _attachmentList->setMinimumHeight(120);
     _attachmentList->setStyleSheet(QStringLiteral(
-        "QListWidget { background: %1; border: 1px solid %2; border-radius: 8px; }")
+        "QListWidget { background: %1; border: 1px solid %2; border-radius: 10px; }")
         .arg(SouveraTheme::instance()->color(SouveraTheme::Color::Surface).name(),
              SouveraTheme::instance()->color(SouveraTheme::Color::Border).name()));
     connect(_attachmentList, &QListWidget::itemDoubleClicked, this,
@@ -302,7 +304,7 @@ void DeckCardDetailDialog::renderLabels()
         const auto textColor = chipColor.lightness() > 140 ? QStringLiteral("#1c2430")
                                                            : QStringLiteral("#ffffff");
         btn->setStyleSheet(QStringLiteral(
-            "QPushButton { background: %1; color: %2; border: none; border-radius: 4px;"
+            "QPushButton { background: %1; color: %2; border: none; border-radius: 6px;"
             "  font-size: 11px; padding: 3px 8px; text-align: left; }"
             "QPushButton:checked { border: 2px solid %3; }")
             .arg(chipColor.name(), textColor,

@@ -718,7 +718,8 @@ void TalkPanel::setApiStatus(const QString &message, bool isError)
     _apiStatusLabel->setText(message);
     _apiStatusLabel->setStyleSheet(QStringLiteral(
         "color: %1; padding: 2px 14px; font-size: 11px; background: transparent;")
-        .arg(isError ? QStringLiteral("#ef4444") : QStringLiteral("#64748b")));
+        .arg(isError ? SouveraTheme::instance()->color(SouveraTheme::Color::Danger).name()
+                     : SouveraTheme::instance()->color(SouveraTheme::Color::TextMuted).name()));
 }
 
 void TalkPanel::onConversationSelected()

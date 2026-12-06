@@ -288,11 +288,12 @@ QWidget *DeckTodayView::buildRow(const QJsonObject &entry, DueChip chipKind)
     row->setProperty("todayCardJson", card);
     row->installEventFilter(this);
     row->setStyleSheet(QStringLiteral(
-        "QWidget#TodayCardRow { background-color: %1; border-radius: 8px; border: 1px solid %2; }"
-        "QWidget#TodayCardRow:hover { background-color: %3; }")
+        "QWidget#TodayCardRow { background-color: %1; border-radius: 10px; border: 1px solid %2; }"
+        "QWidget#TodayCardRow:hover { background-color: %3; border-color: %4; }")
         .arg(theme->color(SouveraTheme::Color::Surface).name(),
              theme->color(SouveraTheme::Color::Border).name(),
-             theme->color(SouveraTheme::Color::SurfaceHover).name()));
+             theme->color(SouveraTheme::Color::SurfaceHover).name(),
+             theme->color(SouveraTheme::Color::BorderStrong).name()));
 
     auto *rowLayout = new QHBoxLayout(row);
     rowLayout->setContentsMargins(Metrics::SpacingS, Metrics::SpacingS,

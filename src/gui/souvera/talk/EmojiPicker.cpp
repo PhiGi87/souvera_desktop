@@ -4,6 +4,7 @@
  */
 
 #include "EmojiPicker.h"
+#include "theme/SouveraTheme.h"
 
 #include <QGridLayout>
 #include <QKeyEvent>
@@ -129,7 +130,8 @@ EmojiPicker::EmojiPicker(QWidget *parent)
 void EmojiPicker::addCategory(const QString &title, const QStringList &emojis, int &row)
 {
     auto *label = new QLabel(title, this);
-    label->setStyleSheet(QStringLiteral("color: #64748b; font-size: 11px; padding-top: 4px;"));
+    label->setStyleSheet(QStringLiteral("color: %1; font-size: 11px; padding-top: 4px;")
+        .arg(SouveraTheme::instance()->color(SouveraTheme::Color::TextMuted).name()));
     _grid->addWidget(label, row++, 0, 1, kColumns);
 
     int col = 0;

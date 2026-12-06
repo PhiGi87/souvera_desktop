@@ -25,8 +25,11 @@ constexpr int SpacingXXL = 32;
 constexpr int CardMargin = SpacingL; //!< outer margin of a content page
 constexpr int CardPaddingH = SpacingL; //!< horizontal padding inside a card
 constexpr int CardPaddingV = 14; //!< vertical padding inside a card
-constexpr int CardRadius = 10; //!< card corner radius, matches QSS #FolderRow
+constexpr int CardRadius = 12; //!< card corner radius, matches QSS #FolderRow
 constexpr int CardSpacing = 10; //!< vertical spacing between rows in a card
+
+constexpr int ControlRadius = 10; //!< input/button corner radius, matches QSS
+constexpr int ControlHeight = 36; //!< input/button target height, matches QSS
 
 constexpr int ToolbarHeight = 44; //!< panel toolbar min height, matches QSS
 constexpr int NavWidth = 220; //!< settings category navigation width

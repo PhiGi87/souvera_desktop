@@ -40,55 +40,66 @@ struct Palette {
     QColor accentPressed;
     QColor onAccent;
     QColor danger;
+    QColor dangerHover;
     QColor success;
+    QColor successHover;
     QColor warning;
 };
 
+// Dark theme: modern slate with a cool blue undertone. Surfaces step up
+// gradually from the sidebar (deepest) to content and raised cards; text
+// levels are clearly separated for hierarchy.
 const Palette &darkPalette()
 {
     static const Palette p{
-        QStringLiteral("#0d1424"),
-        QStringLiteral("#121a2e"),
-        QStringLiteral("#0a101e"),
-        QStringLiteral("#1b2740"),
-        QStringLiteral("#22314e"),
-        QStringLiteral("#22304a"),
-        QStringLiteral("#33415f"),
-        QStringLiteral("#e2e8f0"),
-        QStringLiteral("#94a3b8"),
-        QStringLiteral("#64748b"),
-        QStringLiteral("#475569"),
-        QStringLiteral("#4bbfea"),
+        QStringLiteral("#10151d"),
+        QStringLiteral("#141a23"),
+        QStringLiteral("#0a0e14"),
+        QStringLiteral("#1c2430"),
+        QStringLiteral("#263140"),
+        QStringLiteral("#263041"),
+        QStringLiteral("#37455c"),
+        QStringLiteral("#eef2f7"),
+        QStringLiteral("#a9b4c4"),
+        QStringLiteral("#6e7b8c"),
+        QStringLiteral("#4d5970"),
         QStringLiteral("#38bdf8"),
+        QStringLiteral("#5ec8fa"),
         QStringLiteral("#0ea5e9"),
-        QStringLiteral("#0d1424"),
+        QStringLiteral("#0a1626"),
         QStringLiteral("#ef4444"),
-        QStringLiteral("#22c55e"),
-        QStringLiteral("#eab308"),
+        QStringLiteral("#f46565"),
+        QStringLiteral("#34d399"),
+        QStringLiteral("#59dfae"),
+        QStringLiteral("#fbbf24"),
     };
     return p;
 }
 
+// Light theme: warm-neutral surfaces (soft stone grays) with a saturated
+// blue accent; hover/press steps go darker for filled elements.
 const Palette &lightPalette()
 {
     static const Palette p{
-        QStringLiteral("#eef4fb"),
+        QStringLiteral("#f4f2ee"),
         QStringLiteral("#ffffff"),
-        QStringLiteral("#e3edf8"),
+        QStringLiteral("#ecebe6"),
         QStringLiteral("#ffffff"),
-        QStringLiteral("#f1f6fc"),
-        QStringLiteral("#d7e4f3"),
-        QStringLiteral("#c3d5ec"),
-        QStringLiteral("#10203c"),
-        QStringLiteral("#475569"),
-        QStringLiteral("#64748b"),
-        QStringLiteral("#94a3b8"),
-        QStringLiteral("#1b55c2"),
-        QStringLiteral("#2360c9"),
-        QStringLiteral("#17479f"),
+        QStringLiteral("#f2f0ea"),
+        QStringLiteral("#e4e1d9"),
+        QStringLiteral("#cfcbc1"),
+        QStringLiteral("#201d18"),
+        QStringLiteral("#5b564c"),
+        QStringLiteral("#847e71"),
+        QStringLiteral("#aca697"),
+        QStringLiteral("#2563eb"),
+        QStringLiteral("#1e53d2"),
+        QStringLiteral("#1947b8"),
         QStringLiteral("#ffffff"),
         QStringLiteral("#dc2626"),
+        QStringLiteral("#b91c1c"),
         QStringLiteral("#16a34a"),
+        QStringLiteral("#15803d"),
         QStringLiteral("#d97706"),
     };
     return p;
@@ -228,8 +239,12 @@ QColor SouveraTheme::color(Color role) const
         return p.onAccent;
     case Color::Danger:
         return p.danger;
+    case Color::DangerHover:
+        return p.dangerHover;
     case Color::Success:
         return p.success;
+    case Color::SuccessHover:
+        return p.successHover;
     case Color::Warning:
         return p.warning;
     }
@@ -273,22 +288,19 @@ QString SouveraTheme::styleSheet() const
     tokens.insert(QStringLiteral("accentPressed"), p.accentPressed.name());
     tokens.insert(QStringLiteral("onAccent"), p.onAccent.name());
     tokens.insert(QStringLiteral("danger"), p.danger.name());
+    tokens.insert(QStringLiteral("dangerHover"), p.dangerHover.name());
     tokens.insert(QStringLiteral("success"), p.success.name());
+    tokens.insert(QStringLiteral("successHover"), p.successHover.name());
     tokens.insert(QStringLiteral("warning"), p.warning.name());
-    tokens.insert(QStringLiteral("overlayHover"), rgba(overlay, 4));
-    tokens.insert(QStringLiteral("overlayHoverStrong"), rgba(overlay, 6));
-    tokens.insert(QStringLiteral("accentOverlay"), rgba(p.accent, 8));
-    tokens.insert(QStringLiteral("accentOverlayHover"), rgba(p.accent, 12));
+    tokens.insert(QStringLiteral("overlayHover"), rgba(overlay, 6));
+    tokens.insert(QStringLiteral("overlayHoverStrong"), rgba(overlay, 10));
+    tokens.insert(QStringLiteral("accentOverlay"), rgba(p.accent, 10));
+    tokens.insert(QStringLiteral("accentOverlayHover"), rgba(p.accent, 15));
+    tokens.insert(QStringLiteral("scrollThumb"), rgba(overlay, 35));
+    tokens.insert(QStringLiteral("scrollThumbHover"), rgba(overlay, 55));
 
-    const auto gradientTop = _theme == Theme::Dark ? QColor(0x4b, 0xbf, 0xea) : QColor(0x23, 0x60, 0xc9);
-    const auto gradientBottom = _theme == Theme::Dark ? QColor(0x3b, 0x86, 0xd0) : QColor(0x1b, 0x55, 0xc2);
     const auto accentSecondary = _theme == Theme::Dark ? QColor(0x3b, 0x86, 0xd0) : QColor(0x23, 0x60, 0xc9);
-    const auto accentDeep = _theme == Theme::Dark ? QColor(0x49, 0x6b, 0xbf) : QColor(0x1b, 0x55, 0xc2);
-    tokens.insert(QStringLiteral("accentGradient"),
-                  QStringLiteral("qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 %1, stop:1 %2)")
-                      .arg(gradientTop.name(), gradientBottom.name()));
     tokens.insert(QStringLiteral("accentSecondary"), accentSecondary.name());
-    tokens.insert(QStringLiteral("accentDeep"), accentDeep.name());
 
     for (auto it = tokens.cbegin(); it != tokens.cend(); ++it) {
         qss.replace(QStringLiteral("@") + it.key() + QStringLiteral("@"), it.value());
@@ -324,20 +336,22 @@ void SouveraTheme::styleComboPopup(QComboBox *combo) const
     // list. Theme the container directly.
     if (auto *container = combo->view()->parentWidget()) {
         container->setStyleSheet(QStringLiteral(
-            "background: %1; border: none;")
-            .arg(color(Color::Surface).name()));
+            "background: %1; border: 1px solid %2; border-radius: 10px;")
+            .arg(color(Color::Surface).name(),
+                 color(Color::BorderStrong).name()));
     }
     if (auto *view = qobject_cast<QWidget *>(combo->view())) {
         view->setStyleSheet(QStringLiteral(
             "QListView { background: %1; color: %2; border: none; outline: none; }"
-            "QListView::item { min-height: 28px; padding: 6px 12px; }"
-            "QListView::item:hover { background: %3; color: %4; }"
-            "QListView::item:selected { background: %5; color: %2; }")
+            "QListView::item { min-height: 28px; padding: 5px 12px;"
+            "  margin: 1px 2px; border-radius: 8px; }"
+            "QListView::item:hover { background: %3; color: %2; }"
+            "QListView::item:selected { background: %4; color: %5; }")
             .arg(color(Color::Surface).name(),
                  color(Color::TextPrimary).name(),
                  color(Color::SurfaceHover).name(),
-                 color(Color::TextPrimary).name(),
-                 color(Color::Accent).name()));
+                 color(Color::Accent).name(),
+                 color(Color::OnAccent).name()));
     }
 }
 
