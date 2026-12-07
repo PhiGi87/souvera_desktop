@@ -21,7 +21,6 @@
 #include "openfilemanager.h"
 #include "owncloudsetupwizard.h"
 #include "progressdispatcher.h"
-#include "settingsdialog.h"
 #include "theme.h"
 #include "wheelhandler.h"
 #include "syncconflictsmodel.h"
@@ -91,7 +90,6 @@ const char propertyAccountC[] = "oc_account";
 ownCloudGui::ownCloudGui(Application *parent)
     : QObject(parent)
     , _tray(nullptr)
-    , _settingsDialog(nullptr)
     , _logBrowser(nullptr)
 #ifdef WITH_LIBCLOUDPROVIDERS
     , _bus(QDBusConnection::sessionBus())
@@ -229,16 +227,13 @@ bool ownCloudGui::cloudProviderApiAvailable()
 // This should rather be in application.... or rather in ConfigFile?
 void ownCloudGui::slotOpenSettingsDialog()
 {
-    // if account is set up, start the configuration wizard.
-    if (!AccountManager::instance()->accounts().isEmpty()) {
-        if (_settingsDialog.isNull() || QApplication::activeWindow() != _settingsDialog) {
-            slotShowSettings();
-        } else {
-            _settingsDialog->close();
-        }
+    // Souvera: there is exactly one settings surface — the settings page of
+    // the Souvera main window. Without a workspace account the main window
+    // enforces the mandatory setup instead.
+    if (AccountManager::instance()->accounts().isEmpty()) {
+        slotShowMainWindow();
     } else {
-        qCInfo(lcApplication) << "No configured folders yet, starting setup wizard";
-        slotNewAccountWizard();
+        slotShowSettings();
     }
 }
 
@@ -257,6 +252,18 @@ void ownCloudGui::slotOpenMainDialog()
     qDebug() << "[ownCloudGui] main window shown and activated";
 }
 
+void ownCloudGui::slotShowMainWindow()
+{
+    // While the mandatory workspace setup runs (no account configured yet),
+    // the wizard must stay in front of the disabled main window; raising the
+    // window here would bury it.
+    if (AccountManager::instance()->accounts().isEmpty()
+        && OwncloudSetupWizard::bringWizardToFrontIfVisible()) {
+        return;
+    }
+    slotOpenMainDialog();
+}
+
 void ownCloudGui::slotShowSouveraWorkspace()
 {
     slotOpenMainDialog();
@@ -268,17 +275,10 @@ void ownCloudGui::slotTrayClicked(QSystemTrayIcon::ActivationReason reason)
     if (reason == QSystemTrayIcon::DoubleClick && currentUser && currentUser->hasLocalFolder()) {
         currentUser->openLocalFolder();
     } else if (reason == QSystemTrayIcon::Trigger) {
-	if (AccountManager::instance()->accounts().isEmpty()) {
-	    // Without a configured account the tray icon drives the setup wizard
-	    // directly: open it, or bring the existing one back to front instead
-	    // of opening a second wizard.
-	    if (!OwncloudSetupWizard::bringWizardToFrontIfVisible()) {
-		slotNewAccountWizard();
-	    }
-	} else {
-	    // Souvera: single tray click opens the Souvera Workspace with all panels
-	    slotOpenMainDialog();
-	}
+        // Souvera: a single tray click always opens the main window. Without
+        // a workspace account it enforces the mandatory setup wizard, so the
+        // tray starts no second wizard on its own.
+        slotShowMainWindow();
     }
     // FIXME: Also make sure that any auto updater dialogue https://github.com/owncloud/client/issues/5613
     // or SSL error dialog also comes to front.
@@ -698,45 +698,17 @@ void ownCloudGui::slotSettingsDialogActivated()
 #ifdef Q_OS_MACOS
 void ownCloudGui::slotShowSettingsForSandboxReapproval()
 {
-    AccountState *targetAccount = nullptr;
-    for (const auto &folder : FolderMan::instance()->map()) {
-        if (folder->needsSandboxBookmark()) {
-            targetAccount = folder->accountState();
-            break;
-        }
-    }
-
-    const auto dialogAlreadyExisted = !_settingsDialog.isNull();
+    // The legacy settings dialog is gone; the Souvera settings page is the
+    // single surface where sandbox reapproval is handled.
     slotShowSettings();
-
-    if (targetAccount && !_settingsDialog.isNull()) {
-        if (dialogAlreadyExisted) {
-            // Dialog was already open — no timer race, switch page directly.
-            _settingsDialog->showAccount(targetAccount);
-        } else {
-            // Dialog was just created — its constructor queued a 1 ms
-            // QTimer::singleShot for showFirstPage(). Store the account so
-            // showFirstPage() navigates there instead of the General tab.
-            _settingsDialog->setInitialAccount(targetAccount);
-        }
-    }
 }
 #endif
-
-void ownCloudGui::slotShowSyncProtocol()
-{
-    slotShowSettings();
-    //_settingsDialog->showActivityPage();
-}
-
 
 void ownCloudGui::slotShutdown()
 {
     // explicitly close windows. This is somewhat of a hack to ensure
     // that saving the geometries happens ASAP during a OS shutdown
     // those do delete on close
-    if (!_settingsDialog.isNull())
-        _settingsDialog->close();
     if (!_logBrowser.isNull())
         _logBrowser->deleteLater();
 

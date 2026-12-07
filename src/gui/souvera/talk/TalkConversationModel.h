@@ -52,6 +52,14 @@ public:
      *  first message newer than this id. */
     [[nodiscard]] qint64 lastReadMessage(const QString &token) const;
 
+    /** Overwrites the stored unreadMessages count of @p token (client-side
+     *  optimistic read state before the server round-trip) and emits
+     *  dataChanged for the row so the list chip repaints at once. */
+    void setUnreadCount(const QString &token, int count);
+
+    /** Sum of the stored unreadMessages counts over all conversations. */
+    [[nodiscard]] int totalUnread() const;
+
 private:
     QJsonArray _conversations;
 };

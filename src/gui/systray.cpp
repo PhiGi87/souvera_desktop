@@ -11,7 +11,6 @@
 #include "config.h"
 #include "common/utility.h"
 #include "tray/svgimageprovider.h"
-#include "search/unifiedsearchresultslistmodel.h"
 #include "tray/usermodel.h"
 #include "wheelhandler.h"
 #include "tray/trayimageprovider.h"
@@ -19,10 +18,6 @@
 #include "accessmanager.h"
 #include "callstatechecker.h"
 #include "guiutility.h"
-
-#ifdef Q_OS_MACOS
-#include "foregroundbackground_interface.h"
-#endif
 
 #include <QCursor>
 #include <QEvent>
@@ -192,13 +187,6 @@ void Systray::create()
     connect(FolderMan::instance(), &FolderMan::folderListChanged, this, &Systray::slotUpdateSyncPausedState);
 }
 
-void Systray::showWindow(WindowPosition position)
-{
-    Q_UNUSED(position)
-
-    showActivitiesWindow();
-}
-
 void Systray::showTrayPopup(WindowPosition position)
 {
     if (isOpen()) {
@@ -206,7 +194,9 @@ void Systray::showTrayPopup(WindowPosition position)
     }
 
     if (!isSystemTrayAvailable()) {
-        showActivitiesWindow();
+        // Souvera: without a system tray there is no popup to position, so
+        // fall back to the main window.
+        emit openWorkspace();
         return;
     }
 
@@ -235,336 +225,37 @@ void Systray::hideWindow()
     setIsOpen(false);
 }
 
-void Systray::showQMLWindow()
-{
-    showActivitiesWindow();
-}
-
 void Systray::showActivitiesWindow(int userIndex)
 {
-    const auto userModel = UserModel::instance();
-    if (!userModel) {
-        return;
-    }
-
-    const auto targetUserId = userIndex >= 0 ? userIndex : userModel->currentUserId();
-    const auto user = userModel->user(targetUserId);
-    if (!user) {
-        qCWarning(lcSystray) << "Invalid user index for activities window:" << targetUserId;
-        return;
-    }
-
-    hideWindow();
-
-    if (!_trayEngine) {
-        qCWarning(lcSystray) << "Could not open activities window as no tray engine was available";
-        return;
-    }
-
-    const auto windowKey = user->account()->id();
-
-    if (const auto existingWindow = _activitiesWindows.value(windowKey)) {
-        positionWindowAtScreenCenter(existingWindow.data());
-        existingWindow->show();
-        existingWindow->raise();
-        existingWindow->requestActivate();
-        userModel->fetchActivityModel(targetUserId);
-        return;
-    }
-
-    const QVariantMap initialProperties{
-        {"userIndex", targetUserId},
-        {"currentUser", QVariant::fromValue(user)},
-        {"activityModel", QVariant::fromValue(user->getActivityModel())},
-    };
-    QQmlComponent activitiesWindowComponent(trayEngine(), QStringLiteral("qrc:/qml/src/gui/ActivitiesWindow.qml"));
-
-    if (activitiesWindowComponent.isError()) {
-        qCWarning(lcSystray) << activitiesWindowComponent.errorString();
-        qCWarning(lcSystray) << activitiesWindowComponent.errors();
-        return;
-    }
-
-    const auto createdObject = activitiesWindowComponent.createWithInitialProperties(initialProperties);
-    const auto window = qobject_cast<QQuickWindow *>(createdObject);
-    if (!window) {
-        qCWarning(lcSystray) << "Activities window resulted in creation of object that was not a window!";
-        if (createdObject) {
-            createdObject->deleteLater();
-        }
-        return;
-    }
-
-    _activitiesWindows.insert(windowKey, window);
-    window->setIcon(Theme::instance()->applicationIcon());
-
-#ifdef Q_OS_MACOS
-    auto *fgbg = new ForegroundBackground(this);
-    window->installEventFilter(fgbg);
-#endif
-
-#if defined(Q_OS_MACOS)
-    configureMacOSExpandedQuickWindow(window);
-#endif
-
-    connect(window, &QObject::destroyed, this, [this, windowKey] {
-        _activitiesWindows.remove(windowKey);
-    });
-
-    positionWindowAtScreenCenter(window);
-    window->show();
-    window->raise();
-    window->requestActivate();
-    userModel->fetchActivityModel(targetUserId);
+    // Souvera: the legacy QML activities window was removed. Callers from the
+    // Qt tray popup, the macOS tray popup and the old settings dialog land on
+    // the Souvera main window, which hosts the workspace and all settings.
+    Q_UNUSED(userIndex)
+    emit openWorkspace();
 }
 
 void Systray::showAssistantWindow(int userIndex)
 {
-    const auto userModel = UserModel::instance();
-    if (!userModel) {
-        return;
-    }
-
-    const auto targetUserId = userIndex >= 0 ? userIndex : userModel->currentUserId();
-    const auto user = userModel->user(targetUserId);
-    if (!user || !user->isNcAssistantEnabled()) {
-        qCWarning(lcSystray) << "Not opening assistant window for account without assistant support:" << targetUserId;
-        return;
-    }
-
-    hideWindow();
-
-    if (!_trayEngine) {
-        qCWarning(lcSystray) << "Could not open assistant window as no tray engine was available";
-        return;
-    }
-
-    const auto windowKey = user->account()->id();
-
-    if (const auto existingWindow = _assistantWindows.value(windowKey)) {
-        positionWindowAtScreenCenter(existingWindow.data());
-        existingWindow->show();
-        existingWindow->raise();
-        existingWindow->requestActivate();
-        return;
-    }
-
-    const QVariantMap initialProperties{
-        {"userIndex", targetUserId},
-        {"currentUser", QVariant::fromValue(user)},
-    };
-    QQmlComponent assistantWindowComponent(trayEngine(), QStringLiteral("qrc:/qml/src/gui/AssistantWindow.qml"));
-
-    if (assistantWindowComponent.isError()) {
-        qCWarning(lcSystray) << assistantWindowComponent.errorString();
-        qCWarning(lcSystray) << assistantWindowComponent.errors();
-        return;
-    }
-
-    const auto createdObject = assistantWindowComponent.createWithInitialProperties(initialProperties);
-    const auto window = qobject_cast<QQuickWindow *>(createdObject);
-    if (!window) {
-        qCWarning(lcSystray) << "Assistant window resulted in creation of object that was not a window!";
-        if (createdObject) {
-            createdObject->deleteLater();
-        }
-        return;
-    }
-
-    _assistantWindows.insert(windowKey, window);
-    window->setIcon(Theme::instance()->applicationIcon());
-
-#ifdef Q_OS_MACOS
-    auto *fgbg = new ForegroundBackground(this);
-    window->installEventFilter(fgbg);
-#endif
-
-#if defined(Q_OS_MACOS)
-    configureMacOSExpandedQuickWindow(window);
-#endif
-
-    connect(window, &QObject::destroyed, this, [this, windowKey] {
-        _assistantWindows.remove(windowKey);
-    });
-
-    positionWindowAtScreenCenter(window);
-    window->show();
-    window->raise();
-    window->requestActivate();
+    // Souvera: the legacy QML assistant window was removed; the main window is
+    // the single workspace surface.
+    Q_UNUSED(userIndex)
+    emit openWorkspace();
 }
 
 void Systray::showSearchWindow(int userIndex)
 {
-    const auto userModel = UserModel::instance();
-    if (!userModel) {
-        return;
-    }
-
-    const auto targetUserId = userIndex >= 0 ? userIndex : userModel->currentUserId();
-    const auto user = userModel->user(targetUserId);
-    if (!user) {
-        qCWarning(lcSystray) << "Invalid user index for search window:" << targetUserId;
-        return;
-    }
-
-    hideWindow();
-
-    if (!_trayEngine) {
-        qCWarning(lcSystray) << "Could not open search window as no tray engine was available";
-        return;
-    }
-
-    const auto accountState = user->accountState();
-    if (!accountState) {
-        qCWarning(lcSystray) << "Could not open search window without an account state";
-        return;
-    }
-
-    const auto windowKey = user->account()->id();
-
-    if (const auto existingWindow = _searchWindows.value(windowKey)) {
-        positionWindowAtScreenCenter(existingWindow.data());
-        existingWindow->show();
-        existingWindow->raise();
-        existingWindow->requestActivate();
-        return;
-    }
-
-    QQmlComponent searchWindowComponent(trayEngine(), "com.nextcloud.desktopclient.search"_L1, "SearchWindow"_L1);
-
-    if (searchWindowComponent.isError()) {
-        qCWarning(lcSystray) << searchWindowComponent.errorString();
-        qCWarning(lcSystray) << searchWindowComponent.errors();
-        return;
-    }
-
-    auto *const searchModel = new UnifiedSearchResultsListModel(accountState.data(), accountState.data());
-    const QVariantMap initialProperties{
-        {"account", QVariantMap{
-                        {"avatar", user->avatarUrl()},
-                        {"name", user->name()},
-                        {"server", user->server()},
-                    }},
-        {"searchModel", QVariant::fromValue(searchModel)},
-    };
-    const auto createdObject = searchWindowComponent.createWithInitialProperties(initialProperties);
-    const auto window = qobject_cast<QQuickWindow *>(createdObject);
-    if (!window) {
-        qCWarning(lcSystray) << "Search window resulted in creation of object that was not a window!";
-        if (createdObject) {
-            createdObject->deleteLater();
-        }
-        searchModel->deleteLater();
-        return;
-    }
-
-    _searchWindows.insert(windowKey, window);
-    window->setIcon(Theme::instance()->applicationIcon());
-
-#ifdef Q_OS_MACOS
-    auto *fgbg = new ForegroundBackground(this);
-    window->installEventFilter(fgbg);
-#endif
-
-#if defined(Q_OS_MACOS)
-    configureMacOSExpandedQuickWindow(window);
-#endif
-
-    connect(window, &QObject::destroyed, this, [this, windowKey] {
-        _searchWindows.remove(windowKey);
-    });
-    connect(window, &QObject::destroyed, searchModel, &QObject::deleteLater);
-    const auto searchModelGuard = QPointer<UnifiedSearchResultsListModel>(searchModel);
-    connect(window, &QWindow::visibleChanged, window, [window, searchModelGuard](const bool visible) {
-        if (!visible) {
-            if (searchModelGuard) {
-                searchModelGuard->deleteLater();
-            }
-            window->deleteLater();
-        }
-    });
-    connect(accountState.data(), &QObject::destroyed, window, [window] {
-        window->close();
-    });
-
-    positionWindowAtScreenCenter(window);
-    window->show();
-    window->raise();
-    window->requestActivate();
+    // Souvera: the legacy QML unified-search window was removed; the main
+    // window is the single workspace surface.
+    Q_UNUSED(userIndex)
+    emit openWorkspace();
 }
 
 void Systray::showUserStatusWindow(int userIndex)
 {
-    const auto userModel = UserModel::instance();
-    if (!userModel || userIndex < 0 || userIndex >= userModel->rowCount()) {
-        qCWarning(lcSystray) << "Invalid user index for user status window:" << userIndex;
-        return;
-    }
-
-    const auto userModelIndex = userModel->index(userIndex);
-    if (!userModel->isUserConnected(userIndex)
-        || !userModel->data(userModelIndex, UserModel::ServerHasUserStatusRole).toBool()) {
-        qCDebug(lcSystray) << "Not opening user status window for disconnected or unsupported account:" << userIndex;
-        return;
-    }
-
-    hideWindow();
-
-    if (!_trayEngine) {
-        qCWarning(lcSystray) << "Could not open user status window as no tray engine was available";
-        return;
-    }
-
-    if (_userStatusWindow) {
-        _userStatusWindow->setProperty("userIndex", userIndex);
-        positionWindowAtScreenCenter(_userStatusWindow.data());
-        _userStatusWindow->show();
-        _userStatusWindow->raise();
-        _userStatusWindow->requestActivate();
-        return;
-    }
-
-    const QVariantMap initialProperties{
-        {"userIndex", userIndex},
-    };
-    QQmlComponent userStatusWindowComponent(trayEngine(), QStringLiteral("qrc:/qml/src/gui/UserStatusWindow.qml"));
-
-    if (userStatusWindowComponent.isError()) {
-        qCWarning(lcSystray) << userStatusWindowComponent.errorString();
-        qCWarning(lcSystray) << userStatusWindowComponent.errors();
-        return;
-    }
-
-    const auto createdObject = userStatusWindowComponent.createWithInitialProperties(initialProperties);
-    const auto window = qobject_cast<QQuickWindow *>(createdObject);
-    if (!window) {
-        qCWarning(lcSystray) << "User status window resulted in creation of object that was not a window!";
-        if (createdObject) {
-            createdObject->deleteLater();
-        }
-        return;
-    }
-
-    _userStatusWindow = window;
-    _userStatusWindow->setIcon(Theme::instance()->applicationIcon());
-
-#ifdef Q_OS_MACOS
-    auto *fgbg = new ForegroundBackground(this);
-    _userStatusWindow->installEventFilter(fgbg);
-#endif
-
-#if defined(Q_OS_MACOS)
-    configureMacOSExpandedQuickWindow(_userStatusWindow.data());
-#endif
-
-    connect(_userStatusWindow.data(), &QObject::destroyed, this, [this] {
-        _userStatusWindow = nullptr;
-    });
-
-    positionWindowAtScreenCenter(_userStatusWindow.data());
-    _userStatusWindow->show();
-    _userStatusWindow->raise();
-    _userStatusWindow->requestActivate();
+    // Souvera: the legacy QML user status window was removed; the main window
+    // is the single workspace surface.
+    Q_UNUSED(userIndex)
+    emit openWorkspace();
 }
 
 void Systray::setupContextMenu()
@@ -584,11 +275,13 @@ void Systray::setupContextMenu()
 #if defined(Q_OS_LINUX)
     setupQtTrayContextMenu(_contextMenu, this);
 #else
+    // Souvera: every tray menu entry leads to the main window. Without a
+    // workspace account the main window enforces the mandatory setup wizard,
+    // so the tray starts no second wizard on its own.
     if (AccountManager::instance()->accounts().isEmpty()) {
-        _contextMenu->addAction(tr("Add account"), this, &Systray::openAccountWizard);
+        _contextMenu->addAction(tr("Add account"), this, &Systray::openWorkspace);
     } else {
-        _contextMenu->addAction(tr("Open %1 Desktop", "Open Souvera Workspace main window. Placeholder will be the application name. Please keep it.").arg(APPLICATION_NAME), this, [this]{ showActivitiesWindow(); });
-        _contextMenu->addAction(tr("Souvera Workspace"), this, &Systray::openWorkspace);
+        _contextMenu->addAction(tr("Open %1 Desktop", "Open Souvera Workspace main window. Placeholder will be the application name. Please keep it.").arg(APPLICATION_NAME), this, &Systray::openWorkspace);
     }
 
     auto pauseAction = _contextMenu->addAction(tr("Pause sync"), this, &Systray::slotPauseAllFolders);
@@ -1075,17 +768,9 @@ bool Systray::isOpen() const
 
 bool Systray::isActivitySurfaceVisible() const
 {
-    if (isOpen() || _isTrayContextMenuVisible) {
-        return true;
-    }
-
-    for (auto it = _activitiesWindows.cbegin(); it != _activitiesWindows.cend(); ++it) {
-        if (it.value() && it.value()->isVisible()) {
-            return true;
-        }
-    }
-
-    return false;
+    // The legacy QML activities window no longer exists; the tray popup and
+    // its context menu are the remaining activity-adjacent surfaces.
+    return isOpen() || _isTrayContextMenuVisible;
 }
 
 void Systray::setTrayContextMenuVisible(const bool visible)

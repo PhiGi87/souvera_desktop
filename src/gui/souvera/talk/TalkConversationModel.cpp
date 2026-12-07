@@ -155,13 +155,39 @@ bool TalkConversationModel::hasCall(const QString &token) const
 
 qint64 TalkConversationModel::lastReadMessage(const QString &token) const
 {
-    for (const auto &v : _conversations) {
-        const auto obj = v.toObject();
+    for (int row = 0; row < _conversations.size(); ++row) {
+        const auto obj = _conversations.at(row).toObject();
         if (obj.value(QStringLiteral("token")).toString() == token) {
             return static_cast<qint64>(obj.value(QStringLiteral("lastReadMessage")).toDouble());
         }
     }
     return 0;
+}
+
+void TalkConversationModel::setUnreadCount(const QString &token, int count)
+{
+    for (int row = 0; row < _conversations.size(); ++row) {
+        auto obj = _conversations.at(row).toObject();
+        if (obj.value(QStringLiteral("token")).toString() != token) continue;
+        const auto current = obj.value(QStringLiteral("unreadMessages")).toInt(0);
+        if (current == count) return;
+        obj.insert(QStringLiteral("unreadMessages"), count);
+        // In-place element replacement via QJsonValueRef — no model reset,
+        // so the list selection and scroll position survive.
+        _conversations[row] = obj;
+        emit dataChanged(index(row), index(row));
+        qCDebug(lcTalkConvModel) << "Optimistic unread update:" << token << count;
+        return;
+    }
+}
+
+int TalkConversationModel::totalUnread() const
+{
+    int total = 0;
+    for (const auto &v : _conversations) {
+        total += v.toObject().value(QStringLiteral("unreadMessages")).toInt(0);
+    }
+    return total;
 }
 
 } // namespace OCC

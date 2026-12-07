@@ -12,7 +12,6 @@
 
 #include <QSystemTrayIcon>
 #include <QQmlNetworkAccessManagerFactory>
-#include <QHash>
 #include <QStringListModel>
 
 class QScreen;
@@ -150,13 +149,27 @@ public slots:
     // only for those managed by the C++ engine
     void destroyDialog(QQuickWindow *window) const;
 
-    void showWindow(OCC::Systray::WindowPosition position = OCC::Systray::WindowPosition::Default);
     void showTrayPopup(OCC::Systray::WindowPosition position = OCC::Systray::WindowPosition::Default);
     void hideWindow();
-    void showQMLWindow();
+
+    /**
+     * @brief Opens the Souvera main window.
+     *
+     * The legacy QML activities, assistant, unified-search and user-status
+     * windows were removed; every former entry point lands on the main window
+     * instead. userIndex is accepted for source compatibility with the Qt and
+     * macOS tray popups and is ignored because the main window is not
+     * per-account.
+     */
     void showActivitiesWindow(int userIndex = -1);
+
+    /** @brief Convenience overload of showActivitiesWindow() — opens the Souvera main window. */
     void showAssistantWindow(int userIndex = -1);
+
+    /** @brief Convenience overload of showActivitiesWindow() — opens the Souvera main window. */
     void showSearchWindow(int userIndex = -1);
+
+    /** @brief Convenience overload of showActivitiesWindow() — opens the Souvera main window. */
     void showUserStatusWindow(int userIndex);
 
     void setSyncIsPaused(const bool syncIsPaused);
@@ -223,10 +236,6 @@ private:
 
     std::unique_ptr<QQmlApplicationEngine> _trayEngine;
     QPointer<QMenu> _contextMenu;
-    QHash<QString, QPointer<QQuickWindow>> _activitiesWindows;
-    QHash<QString, QPointer<QQuickWindow>> _assistantWindows;
-    QHash<QString, QPointer<QQuickWindow>> _searchWindows;
-    QPointer<QQuickWindow> _userStatusWindow;
 
     AccessManagerFactory _accessManagerFactory;
 

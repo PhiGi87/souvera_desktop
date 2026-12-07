@@ -9,6 +9,9 @@
 #include "accountstate.h"
 #include "account.h"
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QLoggingCategory>
 #include <QPointer>
@@ -149,6 +152,10 @@ void TalkOcsApi::messagesRequest(const QString &apiBase, const QString &token, q
     QUrlQuery query;
     // lookIntoFuture is a REQUIRED parameter of the Talk chat endpoint —
     // omitting it makes some Talk server versions answer with HTTP 500.
+    // setReadMarker=0 keeps the read cursor exclusively under the client's
+    // control (chat/{token}/read from markRead) — the server would otherwise
+    // advance it on every future poll, marking messages read the user has
+    // never seen (e.g. while the panel is hidden).
     if (lastKnownId > 0) {
         query.addQueryItem(QStringLiteral("lookIntoFuture"), QStringLiteral("1"));
         query.addQueryItem(QStringLiteral("lastKnownMessageId"), QString::number(lastKnownId));
@@ -157,6 +164,7 @@ void TalkOcsApi::messagesRequest(const QString &apiBase, const QString &token, q
         query.addQueryItem(QStringLiteral("lookIntoFuture"), QStringLiteral("0"));
         query.addQueryItem(QStringLiteral("limit"), QStringLiteral("50"));
     }
+    query.addQueryItem(QStringLiteral("setReadMarker"), QStringLiteral("0"));
     url.setQuery(query);
 
     // A plain refetch returns the room's full recent-history page — the
@@ -193,6 +201,9 @@ void TalkOcsApi::longPollMessages(const QString &token, qint64 lastKnownId, qint
     query.addQueryItem(QStringLiteral("lookIntoFuture"), QStringLiteral("1"));
     query.addQueryItem(QStringLiteral("lastKnownMessageId"), QString::number(qMax<qint64>(lastKnownId, 0)));
     query.addQueryItem(QStringLiteral("limit"), QStringLiteral("100"));
+    // setReadMarker=0: the read cursor is set explicitly via markRead() while
+    // the panel is visible — never implicitly by a background poll.
+    query.addQueryItem(QStringLiteral("setReadMarker"), QStringLiteral("0"));
     url.setQuery(query);
 
     const QPointer<TalkOcsApi> self{this};
@@ -277,11 +288,126 @@ void TalkOcsApi::markRead(const QString &token, qint64 lastReadMessageId)
             if (!self) return;
             emit readMarkerUpdated(token);
         },
-        [this, self](int status, const QString &message) {
+        [this, self, token](int status, const QString &message) {
             if (!self) return;
             qCWarning(lcTalkOcsApi) << "markRead failed:" << status << message;
+            // Let the panel drop its per-room throttle so the next cycle
+            // retries the cursor instead of silently never advancing it.
+            emit markReadFailed(token);
         },
         {{QByteArray("Content-Type"), QByteArray("application/json")}});
+}
+
+void TalkOcsApi::uploadAndShareFile(const QString &token, const QString &localPath)
+{
+    const auto base = baseUrlOf(_accountState);
+    if (base.isEmpty() || token.isEmpty()) {
+        emit fileShareFailed(token, QStringLiteral("Kein Konto verbunden."));
+        return;
+    }
+    QFile file(localPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        emit fileShareFailed(token, QStringLiteral("Datei konnte nicht gelesen werden: %1")
+            .arg(QDir::toNativeSeparators(localPath)));
+        return;
+    }
+    const auto data = file.readAll();
+    const auto fileName = QFileInfo(localPath).fileName();
+    if (fileName.isEmpty() || fileName == QLatin1String(".")) {
+        emit fileShareFailed(token, QStringLiteral("Ung\u00FCltiger Dateiname."));
+        return;
+    }
+    qCInfo(lcTalkOcsApi) << "Uploading attachment" << fileName << "(" << data.size()
+                         << "bytes ) to room" << token;
+    uploadStepMkcol(token, QStringLiteral("Talk-Anh\u00E4nge"), fileName, data);
+}
+
+void TalkOcsApi::uploadStepMkcol(const QString &token, const QString &folderName,
+                                 const QString &fileName, const QByteArray &data)
+{
+    // The DAV user root is the account's DAV login name. The attachment
+    // folder sits directly below it; MKCOL answers 405 when it exists —
+    // both outcomes continue the chain.
+    const auto base = baseUrlOf(_accountState);
+    auto url = QUrl(base + QStringLiteral("/remote.php/dav/files/"));
+    url.setPath(url.path() + _accountState->account()->davUser()
+                + QStringLiteral("/") + folderName);
+    const QPointer<TalkOcsApi> self{this};
+    OcsDavClient::davRequest(_accountState, "MKCOL", url, {},
+        [this, self, token, folderName, fileName, data](const QByteArray &, int status) {
+            if (!self) return;
+            if (status >= 200 && status < 300) {
+                uploadStepPut(token, folderName, fileName, data);
+                return;
+            }
+            // 405 = collection already exists — proceed with the upload.
+            if (status == 405) {
+                uploadStepPut(token, folderName, fileName, data);
+                return;
+            }
+            qCWarning(lcTalkOcsApi) << "MKCOL for attachment folder failed:" << status;
+            emit fileShareFailed(token, QStringLiteral("Anhangsordner konnte nicht erstellt werden (HTTP %1).").arg(status));
+        },
+        [this, self, token, folderName, fileName, data](int status, const QString &message) {
+            if (!self) return;
+            // A 405 surfaces through the error callback as well.
+            if (status == 405) {
+                uploadStepPut(token, folderName, fileName, data);
+                return;
+            }
+            qCWarning(lcTalkOcsApi) << "MKCOL for attachment folder failed:" << status << message;
+            emit fileShareFailed(token, message);
+        });
+}
+
+void TalkOcsApi::uploadStepPut(const QString &token, const QString &folderName,
+                               const QString &fileName, const QByteArray &data)
+{
+    const auto base = baseUrlOf(_accountState);
+    auto url = QUrl(base + QStringLiteral("/remote.php/dav/files/"));
+    // File names are arbitrary user input — percent-encode the single path
+    // segment so spaces, umlauts and quotes survive the DAV layer.
+    const auto encodedName = QString::fromUtf8(QUrl::toPercentEncoding(fileName));
+    url.setPath(url.path() + _accountState->account()->davUser()
+                + QStringLiteral("/") + folderName + QStringLiteral("/") + encodedName);
+    const QPointer<TalkOcsApi> self{this};
+    OcsDavClient::binaryRequest(_accountState, "PUT", url, data,
+        [this, self, token, folderName, fileName](const QByteArray &, int) {
+            if (!self) return;
+            uploadStepShare(token, folderName, fileName);
+        },
+        [this, self, token](int status, const QString &message) {
+            if (!self) return;
+            qCWarning(lcTalkOcsApi) << "DAV PUT of attachment failed:" << status;
+            emit fileShareFailed(token, message);
+        });
+}
+
+void TalkOcsApi::uploadStepShare(const QString &token, const QString &folderName,
+                                 const QString &fileName)
+{
+    // Room share (shareType=10): the server posts the chat message with the
+    // {file} parameter itself — no extra chat call needed.
+    const auto base = baseUrlOf(_accountState);
+    const auto url = base + QStringLiteral("/ocs/v2.php/apps/files_sharing/api/v1/shares");
+    QUrlQuery body;
+    body.addQueryItem(QStringLiteral("shareType"), QStringLiteral("10"));
+    body.addQueryItem(QStringLiteral("path"), QStringLiteral("/%1/%2").arg(folderName, fileName));
+    body.addQueryItem(QStringLiteral("shareWith"), token);
+    const QPointer<TalkOcsApi> self{this};
+    OcsDavClient::ocsRequest(_accountState, "POST", url,
+        body.toString(QUrl::FullyEncoded).toUtf8(),
+        [this, self, token, fileName](const QJsonValue &, int) {
+            if (!self) return;
+            qCInfo(lcTalkOcsApi) << "Attachment shared:" << fileName << "to" << token;
+            emit fileSharedToRoom(token);
+        },
+        [this, self, token](int status, const QString &message) {
+            if (!self) return;
+            qCWarning(lcTalkOcsApi) << "Room share of attachment failed:" << status;
+            emit fileShareFailed(token, message);
+        },
+        {{QByteArray("Content-Type"), QByteArray("application/x-www-form-urlencoded")}});
 }
 
 void TalkOcsApi::sendRequest(const QString &token, const QString &text, qint64 replyTo)

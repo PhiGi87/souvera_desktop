@@ -21,6 +21,12 @@
 #include "theme.h"
 #include "common/utility.h"
 
+#if defined(Q_OS_WIN) && defined(HAVE_GSTREAMER)
+// For TalkMediaEngine::requiredPlugins(): the startup cleanup below keeps
+// exactly the plugin DLLs the call media engine needs.
+#include "souvera/talk/TalkMediaEngine.h"
+#endif
+
 #if defined(BUILD_UPDATER)
 #include "updater/updater.h"
 #endif
@@ -140,6 +146,120 @@ void installStartupLogger()
 
 } // namespace
 
+#ifdef Q_OS_WIN
+// ---------------------------------------------------------------------------
+// Startup cleanup of obsolete GStreamer files.
+//
+// Installers up to v34.0.129 bundled GStreamer's FULL runtime (pango/cairo
+// text stack) and ALL 236 plugin DLLs into the install directory. WiX
+// upgrades never remove files, so upgrading in place keeps the poison:
+// pangocairo-1.0-0.dll next to craft's older cairo-2.dll aborts the app at
+// startup ("procedure entry point cairo_ft_font_options_substitute not
+// found"), and the obsolete plugin DLLs make gst_init load pango/cairo
+// plugins again. Clean installs only ever carry the scoped set (the
+// $neededPlugins whitelist in windows-installer.yml), so anything extra
+// found here is contamination and safe to remove.
+//
+// Runs after QApplication exists and before any GStreamer use — the media
+// engine initializes lazily on the first call.
+// ---------------------------------------------------------------------------
+
+Q_LOGGING_CATEGORY(lcSouveraUpgrade, "souvera.upgrade", QtInfoMsg)
+
+namespace {
+
+// True when a DLL of that name is already mapped into this process.
+// GetModuleHandle only looks up, it never loads the library.
+bool isModuleLoaded(const QString &name)
+{
+    return GetModuleHandleW(
+               reinterpret_cast<const wchar_t *>(name.toStdWString().c_str()))
+        != nullptr;
+}
+
+// Removes the directory's files matching nameFilters (files only). Every
+// removal and every failure is logged; failures (file in use) are not
+// fatal — the next start tries again.
+void removeDllsMatching(const QDir &dir, const QStringList &nameFilters,
+                        const char *reason)
+{
+    const auto files = dir.entryList(nameFilters, QDir::Files);
+    for (const auto &name : files) {
+        if (isModuleLoaded(name)) {
+            qCInfo(lcSouveraUpgrade) << "Skipping" << name
+                                     << "- already loaded into this process";
+            continue;
+        }
+        if (QFile::remove(dir.filePath(name))) {
+            qCInfo(lcSouveraUpgrade) << "Removed" << name << "from"
+                                     << dir.absolutePath() << "(" << reason << ")";
+        } else {
+            qCWarning(lcSouveraUpgrade) << "Could not remove" << dir.filePath(name)
+                                        << "- file may be in use";
+        }
+    }
+}
+
+void cleanupObsoleteGStreamerFiles()
+{
+    const QDir appDir(QCoreApplication::applicationDirPath());
+    if (!appDir.exists()) return;
+
+    // 1. pango runtime next to the exe (pangocairo-*, pangoft2-,
+    //    pangowin32-, pango-1.0-0): never part of a craft tree, only old
+    //    broken bundling. Always safe to remove.
+    removeDllsMatching(appDir, {QStringLiteral("pango*.dll")},
+                       "obsolete pango runtime");
+
+    // 2. Old-bundled text-stack runtime DLLs. The current bundling excludes
+    //    exactly these patterns from shipping and nothing in the shipped
+    //    set links them, but craft's own tree could theoretically carry a
+    //    same-named DLL — so only delete files that are not loaded into
+    //    this process.
+    removeDllsMatching(appDir, {QStringLiteral("cairo-*.dll"),
+                                QStringLiteral("fontconfig-*.dll"),
+                                QStringLiteral("pixman-*.dll")},
+                       "obsolete text-rendering runtime");
+
+    // 3. Plugin directory: keep EXACTLY the whitelist (the same list the
+    //    installer bundles), remove every other DLL — 216 obsolete plugin
+    //    DLLs from old installs make gst_init load the pango/cairo text
+    //    plugins again.
+#if defined(HAVE_GSTREAMER)
+    const QDir pluginDir(appDir.filePath(QStringLiteral("gstreamer-plugins")));
+    if (pluginDir.exists()) {
+        const auto keep = TalkMediaEngine::requiredPlugins();
+        const auto files = pluginDir.entryList({QStringLiteral("*.dll")}, QDir::Files);
+        int kept = 0;
+        for (const auto &name : files) {
+            if (keep.contains(name)) {
+                ++kept;
+                continue;
+            }
+            if (isModuleLoaded(name)) {
+                qCInfo(lcSouveraUpgrade) << "Skipping" << name
+                                         << "- already loaded into this process";
+                continue;
+            }
+            if (QFile::remove(pluginDir.filePath(name))) {
+                qCInfo(lcSouveraUpgrade) << "Removed obsolete plugin DLL" << name;
+            } else {
+                qCWarning(lcSouveraUpgrade) << "Could not remove obsolete plugin DLL"
+                                            << pluginDir.filePath(name)
+                                            << "- file may be in use";
+            }
+        }
+        qCInfo(lcSouveraUpgrade) << "gstreamer-plugins cleanup done:"
+                                 << kept << "whitelisted plugin(s) kept";
+    }
+#else
+    qCInfo(lcSouveraUpgrade) << "gstreamer-plugins cleanup skipped: media engine not compiled in";
+#endif
+}
+
+} // namespace
+#endif // Q_OS_WIN
+
 void warnSystray()
 {
     QMessageBox::critical(
@@ -252,6 +372,13 @@ int main(int argc, char **argv)
     // the persistent per-session startup.log for field diagnostics.
     qInstallMessageHandler(startupMessageHandler);
     qDebug() << "Startup logger re-installed over libsync Logger handler";
+
+#ifdef Q_OS_WIN
+    // Remove GStreamer files left behind by broken old installers BEFORE
+    // any GStreamer use (the media engine initializes lazily); running on
+    // every start makes upgraded installs as clean as fresh ones.
+    cleanupObsoleteGStreamerFiles();
+#endif
 
     if (!widgetsStyle.isEmpty()) {
         QApplication::setStyle(QStyleFactory::create(widgetsStyle));

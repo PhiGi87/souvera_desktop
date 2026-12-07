@@ -62,9 +62,25 @@ public:
      * POST chat/{token}/read with a JSON body ("lastReadMessage") — the
      * same JSON shape the web client posts to this endpoint. On success
      * readMarkerUpdated is emitted so the caller can refresh the
-     * conversation list (unread badge, unread divider).
+     * conversation list (unread badge, unread divider); on a server
+     * rejection markReadFailed lets the caller drop its throttle entry so
+     * the next cycle retries.
      */
     void markRead(const QString &token, qint64 lastReadMessageId);
+
+    /**
+     * @brief Uploads @p localPath into the user's Talk attachment folder
+     *        ("Talk-Anhänge") and shares it into @p token's chat.
+     *
+     * Flow (verified against Nextcloud Talk 24):
+     *  1. MKCOL the "Talk-Anhänge" folder (405 = already exists is fine).
+     *  2. DAV PUT the file into that folder.
+     *  3. POST files_sharing shares with shareType=10 (room share) and
+     *     shareWith=<token> — the server itself posts the chat message
+     *     carrying the {file} parameter (attachment card).
+     * fileSharedToRoom / fileShareFailed report the outcome per token.
+     */
+    void uploadAndShareFile(const QString &token, const QString &localPath);
 
     // Native call layer (the mobile-app flow: join/leave over the REST API).
     void joinCall(const QString &token, int flags = 0);
@@ -110,6 +126,14 @@ signals:
     /** The server accepted a markRead() for @p token — the caller can
      *  refetch the conversations so the unread badge and divider follow. */
     void readMarkerUpdated(const QString &token);
+    /** The server rejected a markRead() for @p token — the caller must drop
+     *  its per-room throttle entry so the next cycle retries the cursor. */
+    void markReadFailed(const QString &token);
+    /** uploadAndShareFile() finished for @p token — the caller refetches the
+     *  chat so the new attachment card appears immediately. */
+    void fileSharedToRoom(const QString &token);
+    /** uploadAndShareFile() failed for @p token; @p message is user-readable. */
+    void fileShareFailed(const QString &token, const QString &message);
     /** The server rejected deleting @p messageId in @p token — the caller
      *  must drop its optimistic removal so the message renders again. */
     void messageDeleteFailed(const QString &token, qint64 messageId);
@@ -124,6 +148,15 @@ private:
     void messagesRequest(const QString &apiBase, const QString &token, qint64 lastKnownId);
     void sendRequest(const QString &token, const QString &text, qint64 replyTo);
     void participantsRequest(const QString &apiBase, const QString &token);
+    /** Step 1 of the upload chain: create the attachment folder (no-op 405). */
+    void uploadStepMkcol(const QString &token, const QString &folderName,
+                         const QString &fileName, const QByteArray &data);
+    /** Step 2: DAV PUT the bytes into the folder. */
+    void uploadStepPut(const QString &token, const QString &folderName,
+                       const QString &fileName, const QByteArray &data);
+    /** Step 3: room share (shareType=10) — server posts the chat message. */
+    void uploadStepShare(const QString &token, const QString &folderName,
+                         const QString &fileName);
 
     AccountState *_accountState = nullptr;
 };

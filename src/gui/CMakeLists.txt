@@ -410,6 +410,8 @@ set(client_SRCS
     souvera/talk/TalkMessageWidget.cpp
     souvera/talk/TalkMessageFormatter.h
     souvera/talk/TalkMessageFormatter.cpp
+    souvera/talk/LinkPreview.h
+    souvera/talk/LinkPreview.cpp
     souvera/talk/EmojiPicker.h
     souvera/talk/EmojiPicker.cpp
     souvera/talk/CallWindow.h

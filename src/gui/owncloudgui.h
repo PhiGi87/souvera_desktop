@@ -25,7 +25,6 @@ namespace OCC {
 
 class Folder;
 
-class SettingsDialog;
 class ShareDialog;
 class Application;
 class LogBrowser;
@@ -46,8 +45,6 @@ class ownCloudGui : public QObject
     Q_OBJECT
 public:
     explicit ownCloudGui(Application *parent = nullptr);
-
-    bool checkAccountExists(bool openSettings);
 
     static void raiseDialog(QWidget *raiseWidget);
     static QSize settingsDialogSize() { return {720, 500}; }
@@ -76,7 +73,6 @@ public slots:
 #ifdef Q_OS_MACOS
     void slotShowSettingsForSandboxReapproval();
 #endif
-    void slotShowSyncProtocol();
     void slotShutdown();
     void slotSyncStateChange(OCC::Folder *);
     void slotTrayClicked(QSystemTrayIcon::ActivationReason reason);
@@ -142,9 +138,17 @@ private slots:
     void slotLogin();
     void slotLogout();
 
+    /**
+     * @brief Shows the Souvera main window without burying an active setup wizard.
+     *
+     * While the mandatory workspace setup is running (no account configured
+     * yet), only the wizard is raised; otherwise the main window is created,
+     * shown and activated.
+     */
+    void slotShowMainWindow();
+
 private:
     QPointer<Systray> _tray;
-    QPointer<SettingsDialog> _settingsDialog;
     QPointer<LogBrowser> _logBrowser;
     QPointer<SouveraMainWindow> _mainWindow;
 

@@ -4,6 +4,7 @@
  */
 
 #include "TalkMessageWidget.h"
+#include "LinkPreview.h"
 #include "TalkMessageFormatter.h"
 #include <QPushButton>
 #include <QDesktopServices>
@@ -14,6 +15,7 @@
 #include <QContextMenuEvent>
 #include <QHBoxLayout>
 #include <QMenu>
+#include <QResizeEvent>
 #include <QVBoxLayout>
 #include <QDateTime>
 #include <QPainter>
@@ -25,6 +27,38 @@ Q_LOGGING_CATEGORY(lcTalkMsgWidget, "souvera.talk.messagewidget")
 
 namespace OCC {
 
+namespace {
+
+/** First http(s) URL of a message body, or an empty URL. Code content is
+ *  excluded: URLs inside ``` fences or `inline code` never get previews. */
+QUrl firstPreviewableUrl(const QString &plainText)
+{
+    // Odd-numbered segments after splitting on fences are code blocks.
+    const auto segments = plainText.split(QStringLiteral("```"));
+    if (segments.isEmpty()) return {};
+    auto text = segments.constFirst();
+    static const QRegularExpression inlineCode(QStringLiteral("`[^`]*`"));
+    text.remove(inlineCode);
+
+    static const QRegularExpression urlRe(QStringLiteral("https?://[^\\s`\"'<>]+"));
+    const auto match = urlRe.match(text);
+    if (!match.hasMatch()) return {};
+    auto urlText = match.captured(0);
+    // Strip sentence punctuation that usually trails a written URL; also
+    // keep balanced parentheses intact (Wikipedia-style links).
+    while (!urlText.isEmpty()
+           && (urlText.endsWith(QLatin1Char('.'))
+               || urlText.endsWith(QLatin1Char(','))
+               || urlText.endsWith(QLatin1Char(':'))
+               || urlText.endsWith(QLatin1Char(';'))
+               || urlText.endsWith(QLatin1Char(')')) && urlText.count(QLatin1Char('(')) < urlText.count(QLatin1Char(')')))) {
+        urlText.chop(1);
+    }
+    return QUrl(urlText);
+}
+
+} // namespace
+
 TalkMessageWidget::TalkMessageWidget(bool isOwn, QWidget *parent)
     : QWidget(parent)
     , _isOwn(isOwn)
@@ -33,11 +67,12 @@ TalkMessageWidget::TalkMessageWidget(bool isOwn, QWidget *parent)
     outerLayout->setContentsMargins(4, 2, 4, 2);
 
     _bubble = new QWidget(this);
-    _bubble->setMinimumWidth(200);
+    _bubble->setMinimumWidth(120);
+    // Upper bound is re-derived from the chat width on every resize (~70%).
     _bubble->setMaximumWidth(400);
 
     auto *bubbleLayout = new QVBoxLayout(_bubble);
-    bubbleLayout->setContentsMargins(10, 6, 10, 6);
+    bubbleLayout->setContentsMargins(10, 6, 10, 4);
     bubbleLayout->setSpacing(2);
 
     auto *headerLayout = new QHBoxLayout;
@@ -54,15 +89,22 @@ TalkMessageWidget::TalkMessageWidget(bool isOwn, QWidget *parent)
 
     headerLayout->addStretch();
 
-    _timestampLabel = new QLabel(_bubble);
-    headerLayout->addWidget(_timestampLabel);
-
     bubbleLayout->addLayout(headerLayout);
 
     _textLabel = new QLabel(_bubble);
     _textLabel->setWordWrap(true);
     _textLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     bubbleLayout->addWidget(_textLabel);
+
+    // Timestamp (+ read check on own messages) sits in the bubble's bottom
+    // corner, WhatsApp-style.
+    auto *metaLayout = new QHBoxLayout;
+    metaLayout->setContentsMargins(0, 0, 0, 0);
+    metaLayout->setSpacing(4);
+    metaLayout->addStretch();
+    _metaLabel = new QLabel(_bubble);
+    metaLayout->addWidget(_metaLabel);
+    bubbleLayout->addLayout(metaLayout);
 
     if (_isOwn) {
         outerLayout->addStretch();
@@ -76,7 +118,7 @@ TalkMessageWidget::TalkMessageWidget(bool isOwn, QWidget *parent)
 
     // Right-click anywhere on the bubble (including child labels) opens the
     // message context menu — the filter intercepts the labels' own menus.
-    for (auto *child : std::initializer_list<QObject *>{_bubble, _avatarLabel, _nameLabel, _timestampLabel, _textLabel}) {
+    for (auto *child : std::initializer_list<QObject *>{_bubble, _avatarLabel, _nameLabel, _metaLabel, _textLabel}) {
         child->installEventFilter(this);
     }
 
@@ -125,6 +167,14 @@ void TalkMessageWidget::showContextMenu(const QPoint &globalPos)
     }
 }
 
+void TalkMessageWidget::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    // WhatsApp-style bubble width: ~70% of the chat area, with a floor so
+    // narrow rooms never squeeze the meta row into a wrap.
+    _bubble->setMaximumWidth(qMax(240, static_cast<int>(width() * 0.7)));
+}
+
 void TalkMessageWidget::setMessage(const QJsonObject &msg)
 {
     _messageId = static_cast<qint64>(msg.value(QStringLiteral("id")).toDouble());
@@ -136,7 +186,11 @@ void TalkMessageWidget::setMessage(const QJsonObject &msg)
     _nameLabel->setText(actorDisplayName.isEmpty() ? QStringLiteral("\U0001F464") : actorDisplayName);
 
     const auto dt = QDateTime::fromSecsSinceEpoch(timestamp);
-    _timestampLabel->setText(dt.toString(QStringLiteral("HH:mm")));
+    // Read check only on own bubbles (server accepted the synchronous send);
+    // other messages carry the bare timestamp.
+    _metaLabel->setText(_isOwn
+        ? QStringLiteral("✓ %1").arg(dt.toString(QStringLiteral("HH:mm")))
+        : dt.toString(QStringLiteral("HH:mm")));
 
     const auto messageParameters = msg.value(QStringLiteral("messageParameters")).toObject();
 
@@ -185,6 +239,10 @@ void TalkMessageWidget::setMessage(const QJsonObject &msg)
         _attachmentCard = nullptr;
     }
 
+    // Link previews for text messages with a shareable URL (never for pure
+    // attachment cards — the file card is the message's visual).
+    maybeAddLinkPreview(fileParam.isEmpty() ? _plainText : QString());
+
     QPixmap avatar(24, 24);
     avatar.fill(Qt::transparent);
     {
@@ -203,6 +261,18 @@ void TalkMessageWidget::setMessage(const QJsonObject &msg)
         p.drawText(QRect(0, 0, 24, 24), Qt::AlignCenter, initial);
     }
     _avatarLabel->setPixmap(avatar);
+}
+
+void TalkMessageWidget::setGrouped(bool grouped)
+{
+    _grouped = grouped;
+    _avatarLabel->setVisible(!grouped);
+    _nameLabel->setVisible(!grouped);
+    // Compact vertical rhythm inside a same-sender run.
+    auto *outer = layout();
+    if (outer) {
+        outer->setContentsMargins(4, grouped ? 0 : 2, 4, 2);
+    }
 }
 
 void TalkMessageWidget::setReplyContext(const QString &author, const QString &snippet)
@@ -235,6 +305,26 @@ void TalkMessageWidget::setMessageText(const QString &text, const QJsonObject &m
     _textLabel->setOpenExternalLinks(true);
     _textLabel->setTextInteractionFlags(Qt::TextBrowserInteraction
                                         | Qt::TextSelectableByKeyboard);
+}
+
+void TalkMessageWidget::maybeAddLinkPreview(const QString &plainText)
+{
+    if (plainText.trimmed().isEmpty()) return;
+    const auto url = firstPreviewableUrl(plainText);
+    if (!url.isValid()
+        || (url.scheme() != QLatin1String("http")
+            && url.scheme() != QLatin1String("https"))) {
+        return;
+    }
+    if (_linkPreviewCard) {
+        _linkPreviewCard->deleteLater();
+    }
+    _linkPreviewCard = new LinkPreviewCard(url, _isOwn, _bubble);
+    auto *bubbleLayout = qobject_cast<QVBoxLayout *>(_bubble->layout());
+    if (!bubbleLayout) return;
+    // Directly below the message text (and any reply quote), above the meta
+    // row / attachment card.
+    bubbleLayout->insertWidget(bubbleLayout->indexOf(_textLabel) + 1, _linkPreviewCard);
 }
 
 void TalkMessageWidget::renderAttachment(const QJsonObject &fileParam)
@@ -297,7 +387,9 @@ void TalkMessageWidget::renderAttachment(const QJsonObject &fileParam)
 
     _attachmentCard->setStyleSheet(QStringLiteral(
         "background-color: rgba(128,128,128,40); border-radius: 10px;"));
-    bubbleLayout->addWidget(_attachmentCard);
+    // Below the message text but ABOVE the meta row — the timestamp stays
+    // the bubble's bottom corner.
+    bubbleLayout->insertWidget(bubbleLayout->indexOf(_metaLabel), _attachmentCard);
 }
 
 void TalkMessageWidget::applyThemeDependentStyles()
@@ -330,9 +422,13 @@ void TalkMessageWidget::applyBubbleStyle()
         _textLabel->setStyleSheet(QStringLiteral(
             "font-size: 13px; color: %1;")
             .arg(theme->color(SouveraTheme::Color::OnAccent).name()));
-        _timestampLabel->setStyleSheet(QStringLiteral(
-            "font-size: 11px; color: %1;")
-            .arg(theme->color(SouveraTheme::Color::OnAccent).name()));
+        // Meta row on the accent bubble: on-accent tone, dimmed so the
+        // check/timestamp reads as a quiet corner mark.
+        auto metaColor = theme->color(SouveraTheme::Color::OnAccent);
+        metaColor.setAlpha(185);
+        _metaLabel->setStyleSheet(QStringLiteral(
+            "font-size: 10px; color: %1;")
+            .arg(metaColor.name(QColor::HexArgb)));
     } else {
         _bubble->setStyleSheet(QStringLiteral(
             "background-color: %1; border-radius: 14px;")
@@ -343,8 +439,8 @@ void TalkMessageWidget::applyBubbleStyle()
         _textLabel->setStyleSheet(QStringLiteral(
             "font-size: 13px; color: %1;")
             .arg(theme->color(SouveraTheme::Color::TextPrimary).name()));
-        _timestampLabel->setStyleSheet(QStringLiteral(
-            "font-size: 11px; color: %1;")
+        _metaLabel->setStyleSheet(QStringLiteral(
+            "font-size: 10px; color: %1;")
             .arg(theme->color(SouveraTheme::Color::TextMuted).name()));
     }
 }

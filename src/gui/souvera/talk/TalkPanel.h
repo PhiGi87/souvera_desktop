@@ -20,7 +20,11 @@
 #include <QScrollArea>
 #include <QTextEdit>
 #include <QPushButton>
+#include <QStringList>
 #include <QTimer>
+
+class QDragEnterEvent;
+class QDropEvent;
 
 namespace OCC {
 
@@ -60,6 +64,8 @@ signals:
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void showEvent(QShowEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
 
 private:
     void setupUi();
@@ -83,6 +89,23 @@ private:
     /** Switches the call button between "Anrufen" and "Beitreten" based on
      *  whether the selected room currently has a running call. */
     void updateCallButtonText();
+    /** Shows the chat start page when no room is open, the chat area
+     *  (history, reply bar, composer, call buttons) otherwise. */
+    void updateStartPageVisibility();
+    /** Rebuilds the start page's "Zuletzt aktiv" list from the conversation
+     *  model (the 5 most recent conversations). */
+    void updateStartPage();
+    /** Queues the given local files for upload + share into the open room;
+     *  one upload runs at a time, the rest wait in the queue. */
+    void startFileUpload(const QStringList &localPaths);
+    /** Uploads the next queued file (no-op when the queue is empty). */
+    void processNextUpload();
+    /** Conv poll at 10s while any room shows a call or unread messages,
+     *  30s otherwise — fast call/badge visibility without a busy baseline. */
+    void updateConvPollInterval(bool urgent);
+    /** Connects the account's libsync PushNotifications (notify_push) so
+     *  server notifications trigger an instant conversation refetch. */
+    void wirePushNotifications();
     void pollMessages();
     void pollConversations();
     void armLongPoll();
@@ -102,15 +125,21 @@ private:
     QWidget *_chatContainer = nullptr;
     QLabel *_chatHeaderLabel = nullptr;
     QLabel *_apiStatusLabel = nullptr;
+    QWidget *_startPage = nullptr;         //!< chat start page (no room open)
+    QWidget *_startRecentHost = nullptr;   //!< "Zuletzt aktiv" rows container
+    QWidget *_inputBar = nullptr;          //!< composer row (attach/emoji/input/send)
+    QString _startPageSignature;           //!< skips redundant rebuilds
     QWidget *_replyBar = nullptr;  //!< quote bar above the input (reply mode)
     QLabel *_replyLabel = nullptr;
     QTextEdit *_messageInput = nullptr;
     QPushButton *_sendBtn = nullptr;
+    QPushButton *_attachBtn = nullptr;      //!< paperclip: pick + share files
     QPushButton *_callBtn = nullptr;
     QPushButton *_callMuteBtn = nullptr; //!< joins muted (pre-join mic toggle)
     QTimer *_pollTimer = nullptr;
     QTimer *_longPollBackoffTimer = nullptr; //!< re-arms the chain after a failure
-    QTimer *_convPollTimer = nullptr;        //!< 30s background conversation poll
+    QTimer *_convPollTimer = nullptr;        //!< background conversation poll
+    bool _convPollUrgent = false;            //!< true while the 10s interval runs
 
     TalkConversationModel *_conversationModel = nullptr;
     EmojiPicker *_emojiPicker = nullptr;
@@ -152,6 +181,14 @@ private:
     QHash<QString, qint64> _lastCallStartByToken; //!< callStartTime seen per room
     bool _convBaselineDone = false;            //!< first poll is a silent baseline
     QString _callWindowToken;                  //!< room with an active call window
+
+    // Attachment upload queue (paperclip + drag&drop).
+    QStringList _pendingUploads;
+    bool _uploadBusy = false;
+
+    // Push notification wiring (notify_push → instant conversation refetch).
+    QMetaObject::Connection _pushConn;
+    QMetaObject::Connection _pushReadyConn;
 };
 
 } // namespace OCC

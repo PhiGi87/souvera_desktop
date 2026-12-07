@@ -7,6 +7,14 @@
 #include "theme/SouveraMetrics.h"
 #include "theme/SouveraTheme.h"
 
+#ifdef HAVE_GSTREAMER
+// Media diagnostics: component pre-flight from the call media engine plus
+// the GstDeviceMonitor the engine uses for device routing.
+#include "talk/TalkMediaEngine.h"
+
+#include <gst/gst.h>
+#endif
+
 #include <QAudioDevice>
 #include <QAudioSink>
 #include <QAudioSource>
@@ -65,6 +73,44 @@ QByteArray makeTestTone()
     }
     return data;
 }
+
+#ifdef HAVE_GSTREAMER
+
+// GStreamer device display names for a device class ("Audio/Source",
+// "Audio/Sink", "Video/Source") — the same enumeration the call media
+// engine uses for device routing.
+QStringList gstDeviceNames(const char *classes)
+{
+    QStringList names;
+    auto *monitor = gst_device_monitor_new();
+    gst_device_monitor_add_filter(monitor, classes, nullptr);
+    gst_device_monitor_start(monitor);
+    GList *devices = gst_device_monitor_get_devices(monitor);
+    for (GList *l = devices; l; l = l->next) {
+        names.append(QString::fromUtf8(gst_device_get_display_name(GST_DEVICE(l->data))));
+    }
+    g_list_free_full(devices, reinterpret_cast<GDestroyNotify>(gst_object_unref));
+    gst_device_monitor_stop(monitor);
+    gst_object_unref(monitor);
+    return names;
+}
+
+// Case-insensitive containment match in both directions — a simplified
+// form of the call engine's device matcher (exact > contains > simplified).
+bool deviceNameMatched(const QString &wanted, const QStringList &names)
+{
+    const auto wantedLower = wanted.trimmed().toLower();
+    if (wantedLower.isEmpty()) return false;
+    for (const auto &name : names) {
+        const auto displayLower = name.trimmed().toLower();
+        if (displayLower.contains(wantedLower) || wantedLower.contains(displayLower)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#endif // HAVE_GSTREAMER
 
 } // namespace
 
@@ -140,6 +186,22 @@ AudioVideoSettings::AudioVideoSettings(QWidget *parent)
     hint->setObjectName(QStringLiteral("FolderStatusLabel"));
     hint->setWordWrap(true);
     layout->addWidget(hint);
+
+    auto *diagTitle = new QLabel(QStringLiteral("Diagnose"), this);
+    diagTitle->setObjectName(QStringLiteral("SettingsCardTitle"));
+    layout->addWidget(diagTitle);
+
+    _diagnosticsButton = new QPushButton(QStringLiteral("Medien-System pr\u00FCfen"), this);
+    _diagnosticsButton->setObjectName(QStringLiteral("PanelSecondaryBtn"));
+    layout->addWidget(_diagnosticsButton);
+
+    _diagnosticsResult = new QLabel(this);
+    _diagnosticsResult->setObjectName(QStringLiteral("MediaDiagnosticsResult"));
+    _diagnosticsResult->setWordWrap(true);
+    _diagnosticsResult->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    _diagnosticsResult->hide();
+    layout->addWidget(_diagnosticsResult);
+
     layout->addStretch();
 
     _mediaDevices = new QMediaDevices(this);
@@ -188,6 +250,7 @@ AudioVideoSettings::AudioVideoSettings(QWidget *parent)
         if (checked) startMicTest(); else stopMicTest();
     });
     connect(_outputTestButton, &QPushButton::clicked, this, [this]() { playTestTone(); });
+    connect(_diagnosticsButton, &QPushButton::clicked, this, &AudioVideoSettings::runMediaDiagnostics);
 
     _levelTimer = new QTimer(this);
     _levelTimer->setInterval(LevelTimerMs);
@@ -411,6 +474,117 @@ void AudioVideoSettings::stopTestTone()
         delete _audioSink;
         _audioSink = nullptr;
     }
+}
+
+// The result must be visible text in the page: a user with a broken media
+// stack has to SEE what is missing, not dig through logs.
+void AudioVideoSettings::runMediaDiagnostics()
+{
+    const auto mark = [](bool ok) {
+        return ok ? QStringLiteral("\u2713") : QStringLiteral("\u2717");
+    };
+    QStringList lines;
+
+#ifdef HAVE_GSTREAMER
+    // 1. GStreamer initialisiert — the same on-demand gst_init_check the
+    //    media engine performs before building its pipeline.
+    bool gstReady = false;
+    QString gstError;
+    if (gst_is_initialized()) {
+        gstReady = true;
+    } else {
+        GError *err = nullptr;
+        gstReady = gst_init_check(nullptr, nullptr, &err);
+        if (!gstReady) {
+            gstError = QString::fromUtf8(err ? err->message : "unknown error");
+            if (err) g_error_free(err);
+        }
+    }
+    lines << (gstReady
+        ? QString(mark(true) + QStringLiteral(" GStreamer initialisiert"))
+        : QString(mark(false) + QStringLiteral(" GStreamer nicht initialisiert: ") + gstError));
+
+    if (!gstReady) {
+        lines << mark(false)
+              + QStringLiteral(" Komponenten- und Ger\u00E4tepr\u00FCfung \u00FCbersprungen (GStreamer nicht initialisiert)");
+    } else {
+        // 2. Alle Komponenten: the exact pre-flight list the call engine
+        //    verifies before it builds a pipeline.
+        QString missing;
+        const bool components = TalkMediaEngine::requiredElementsPresent(&missing);
+        if (components) {
+            lines << mark(true) + QStringLiteral(" Alle Medien-Komponenten vorhanden");
+        } else {
+            lines << mark(false) + QStringLiteral(" Fehlende Komponenten: ") + missing;
+        }
+
+        // 3.-6. Device presence plus the configured-selection match, from
+        //       the same GstDeviceMonitor the engine routes devices with.
+        const auto deviceCheck = [&mark](const QString &label, const QString &missingText,
+                                         const QStringList &names,
+                                         const QString &configured) -> QString {
+            if (names.isEmpty()) {
+                return mark(false) + QLatin1Char(' ') + missingText;
+            }
+            const bool isDefault = configured.isEmpty()
+                || configured == QStringLiteral("Systemstandard");
+            const bool matched = isDefault || deviceNameMatched(configured, names);
+            QString detail;
+            if (isDefault) {
+                detail = QStringLiteral(" (Systemstandard)");
+            } else if (matched) {
+                detail = QStringLiteral(" \u2013 Auswahl \u201E%1\u201C gefunden").arg(configured);
+            } else {
+                detail = QStringLiteral(" \u2013 Auswahl \u201E%1\u201C nicht erkannt, Anrufe nutzen den Systemstandard")
+                             .arg(configured);
+            }
+            return mark(matched)
+                + QStringLiteral(" %1: %2 Ger\u00E4t(e) gefunden").arg(label).arg(names.size())
+                + detail;
+        };
+
+        const auto sinks = gstDeviceNames("Audio/Sink");
+        lines << deviceCheck(QStringLiteral("Mikrofon"),
+                             QStringLiteral("Kein Mikrofon gefunden"),
+                             gstDeviceNames("Audio/Source"),
+                             MediaDeviceSettings::inputDescription());
+        lines << deviceCheck(QStringLiteral("Lautsprecher"),
+                             QStringLiteral("Kein Lautsprecher gefunden"),
+                             sinks,
+                             MediaDeviceSettings::outputDescription());
+        lines << deviceCheck(QStringLiteral("Kamera"),
+                             QStringLiteral("Keine Kamera gefunden"),
+                             gstDeviceNames("Video/Source"),
+                             MediaDeviceSettings::cameraDescription());
+
+        // 6. Konfiguriertes Ausgabegerät: what the engine will actually
+        //    route remote call audio to.
+        const auto outputDesc = MediaDeviceSettings::outputDescription();
+        const bool outputDefault = outputDesc.isEmpty()
+            || outputDesc == QStringLiteral("Systemstandard");
+        if (outputDefault) {
+            lines << mark(true)
+                  + QStringLiteral(" Ausgabe: Systemstandard (kein spezielles Ger\u00E4t konfiguriert)");
+        } else if (deviceNameMatched(outputDesc, sinks)) {
+            lines << mark(true)
+                  + QStringLiteral(" Konfiguriertes Ausgabeger\u00E4t gefunden: ") + outputDesc;
+        } else {
+            lines << mark(false)
+                  + QStringLiteral(" Konfiguriertes Ausgabeger\u00E4t \u201E%1\u201C nicht gefunden \u2013 Anrufe nutzen den Systemstandard")
+                      .arg(outputDesc);
+        }
+    }
+#else
+    // Without the media engine there is nothing to pre-flight; tell the
+    // user where calls run instead of showing an empty result.
+    lines << mark(false)
+          + QStringLiteral(" GStreamer-Medien-Engine in dieser Installation nicht enthalten \u2013 Anrufe laufen im Browser");
+#endif
+
+    _diagnosticsResult->setText(lines.join(QLatin1Char('\n')));
+    _diagnosticsResult->show();
+    qCInfo(lcAudioVideoSettings) << "Media diagnostics result:"
+                                 << lines.join(QStringLiteral(" | "));
 }
 
 // Settings pages live inside a QStackedWidget for the whole app lifetime;

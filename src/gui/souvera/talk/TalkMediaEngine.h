@@ -15,6 +15,7 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 #include <gst/gst.h>
@@ -57,6 +58,34 @@ public:
      *  toggle). The state is also honoured by start() for pipelines built
      *  after the call, so the toggle can be used before the engine runs. */
     void setCameraEnabled(bool enabled);
+
+    /** @brief The exact set of GStreamer plugin DLL file names the call
+     *         pipeline needs.
+     *
+     *  Shared list for the startup cleanup in main.cpp: any other plugin
+     *  DLL found in the bundled gstreamer-plugins directory comes from a
+     *  broken old installer and is removed at startup (obsolete plugins
+     *  can drag in the pango/cairo text stack that crashes the app at
+     *  start-up). The installer workflow (windows-installer.yml) bundles
+     *  this same list and must stay in sync.
+     *  @return The 20 required plugin DLL file names (with .dll suffix).
+     */
+    static QStringList requiredPlugins();
+
+    /** @brief Checks that every element factory the call pipeline creates
+     *         exists in the GStreamer registry (gst_element_factory_find,
+     *         no instantiation).
+     *
+     *  Initializes GStreamer on demand (same gst_init_check pattern as
+     *  buildPipeline) so the check also works before the first call.
+     *  @param missing Optional; receives the comma-separated list of
+     *                missing element names, or the initialization failure
+     *                note when GStreamer could not be initialized. Cleared
+     *                on entry.
+     *  @return @c true when all required element factories exist (and
+     *          GStreamer is initialized), @c false otherwise.
+     */
+    static bool requiredElementsPresent(QString *missing = nullptr);
 
 signals:
     void mediaConnected();

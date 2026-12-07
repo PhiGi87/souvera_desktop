@@ -17,6 +17,7 @@
 #include "net/SouveraAccountGate.h"
 #include "notifications/NotificationService.h"
 #include "settings/MediaDeviceSettings.h"
+#include "pushnotifications.h"
 #include "systray.h"
 
 #include "account.h"
@@ -24,13 +25,20 @@
 
 #include <QAudioSink>
 #include <QDateTime>
-#include <QTimer>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFileDialog>
 #include <QHBoxLayout>
 #include <QKeyEvent>
+#include <QLocale>
 #include <QMessageBox>
+#include <QMimeData>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QScreen>
 #include <QStyledItemDelegate>
+#include <QStyle>
+#include <QStyleOption>
 #include <QLabel>
 #include <QLoggingCategory>
 #include <QPushButton>
@@ -39,6 +47,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <functional>
 
 Q_LOGGING_CATEGORY(lcTalkPanel, "souvera.talk.panel")
 
@@ -51,6 +60,8 @@ namespace {
 constexpr int PlainPageLimit = 50;   //!< matches the plain refetch limit in TalkOcsApi
 constexpr int MaxRenderedMessages = 150;
 constexpr int ConvPollIntervalMs = 30 * 1000;
+constexpr int ConvPollUrgentIntervalMs = 10 * 1000;
+constexpr int StartPageRecentCount = 5; //!< "Zuletzt aktiv" row count
 
 /** Chat message id as qint64 (JSON numbers arrive as double). */
 qint64 messageIdOf(const QJsonObject &msg)
@@ -115,6 +126,143 @@ bool resolveReplyContext(const QJsonObject &msg, const QHash<qint64, QJsonObject
     *snippet = plainSnippetOf(parent);
     return true;
 }
+
+/** WhatsApp-style relative time ("gerade eben", "vor 5 Min.", "HH:mm"). */
+QString relativeTimeLabel(qint64 epochSecs)
+{
+    if (epochSecs <= 0) return QString();
+    const auto dt = QDateTime::fromSecsSinceEpoch(epochSecs);
+    const auto secs = dt.secsTo(QDateTime::currentDateTime());
+    if (secs < 60) return QStringLiteral("gerade eben");
+    if (secs < 3600) return QStringLiteral("vor %1 Min.").arg(secs / 60);
+    const auto now = QDateTime::currentDateTime();
+    if (dt.date() == now.date()) return dt.toString(QStringLiteral("HH:mm"));
+    if (dt.date() == now.date().addDays(-1)) return QStringLiteral("Gestern");
+    return dt.toString(QStringLiteral("dd.MM."));
+}
+
+/** Centered small-caps chat divider text ("Heute", "Gestern", "12. Mai"). */
+QString dateSeparatorLabel(const QDate &date)
+{
+    const auto today = QDate::currentDate();
+    if (date == today) return QStringLiteral("Heute");
+    if (date == today.addDays(-1)) return QStringLiteral("Gestern");
+    return QLocale(QLocale::German).toString(date, QStringLiteral("d. MMMM yyyy"));
+}
+
+/** Centered, muted, uppercase divider — date separators and the unread
+ *  divider share this look. */
+QLabel *makeChatDivider(const QString &text, QWidget *parent)
+{
+    auto *label = new QLabel(text.toUpper(), parent);
+    label->setObjectName(QStringLiteral("PanelPlaceholder"));
+    label->setAlignment(Qt::AlignCenter);
+    label->setStyleSheet(QStringLiteral(
+        "font-size: 10px; color: %1; padding: 2px 0;")
+        .arg(SouveraTheme::instance()->color(SouveraTheme::Color::TextMuted).name()));
+    return label;
+}
+
+// Chat start page (empty state) ----------------------------------------------
+
+/**
+ * @brief One clickable row of the start page's "Zuletzt aktiv" list.
+ *
+ * Avatar initial, conversation name, relative last-activity time and an
+ * unread chip; a click invokes @p onClick with the conversation's token.
+ */
+class RecentConversationRow : public QWidget
+{
+public:
+    RecentConversationRow(const QString &token, const QString &name,
+                          const QString &initial, const QString &timeText,
+                          int unread,
+                          std::function<void(const QString &)> onClick,
+                          QWidget *parent = nullptr)
+        : QWidget(parent)
+        , _token(token)
+        , _onClick(std::move(onClick))
+    {
+        setAttribute(Qt::WA_StyledBackground, true);
+        setCursor(Qt::PointingHandCursor);
+        setToolTip(QStringLiteral("%1 \u00F6ffnen").arg(name));
+        auto *layout = new QHBoxLayout(this);
+        layout->setContentsMargins(10, 6, 10, 6);
+        layout->setSpacing(10);
+
+        const auto hue = qHash(name) % 360;
+        QPixmap avatar(36, 36);
+        avatar.fill(Qt::transparent);
+        {
+            QPainter p(&avatar);
+            p.setRenderHint(QPainter::Antialiasing);
+            p.setBrush(QColor::fromHsl(hue, 120, 110));
+            p.setPen(Qt::NoPen);
+            p.drawEllipse(0, 0, 36, 36);
+            p.setPen(Qt::white);
+            auto font = p.font();
+            font.setPixelSize(15);
+            font.setBold(true);
+            p.setFont(font);
+            p.drawText(QRect(0, 0, 36, 36), Qt::AlignCenter, initial);
+        }
+        auto *avatarLabel = new QLabel(this);
+        avatarLabel->setPixmap(avatar);
+        avatarLabel->setFixedSize(36, 36);
+        layout->addWidget(avatarLabel);
+
+        auto *nameLabel = new QLabel(name, this);
+        // Remote data — plain text only.
+        nameLabel->setTextFormat(Qt::PlainText);
+        auto nameFont = font();
+        nameFont.setBold(true);
+        nameLabel->setFont(nameFont);
+        layout->addWidget(nameLabel, 1);
+
+        auto *timeLabel = new QLabel(timeText, this);
+        timeLabel->setTextFormat(Qt::PlainText);
+        timeLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 11px;")
+            .arg(SouveraTheme::instance()->color(SouveraTheme::Color::TextMuted).name()));
+        layout->addWidget(timeLabel);
+
+        if (unread > 0) {
+            auto *chip = new QLabel(this);
+            const auto chipText = unread > 99 ? QStringLiteral("99+") : QString::number(unread);
+            chip->setText(chipText);
+            chip->setAlignment(Qt::AlignCenter);
+            chip->setFixedWidth(qMax(24, QFontMetrics(chip->font()).horizontalAdvance(chipText) + 14));
+            chip->setStyleSheet(QStringLiteral(
+                "background-color: %1; color: %2; border-radius: 10px;"
+                "font-size: 10px; font-weight: bold; padding: 2px 5px;")
+                .arg(SouveraTheme::instance()->color(SouveraTheme::Color::Accent).name(),
+                     SouveraTheme::instance()->color(SouveraTheme::Color::OnAccent).name()));
+            layout->addWidget(chip);
+        }
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        QWidget::mousePressEvent(event);
+        if (event->button() == Qt::LeftButton && _onClick) {
+            _onClick(_token);
+        }
+    }
+
+    void paintEvent(QPaintEvent *event) override
+    {
+        // WA_StyledBackground drives the hover/background QSS painting.
+        Q_UNUSED(event);
+        QStyleOption opt;
+        opt.initFrom(this);
+        auto p = QPainter(this);
+        style()->drawPrimitive(QStyle::PE_Widget, &opt, &p, this);
+    }
+
+private:
+    QString _token;
+    std::function<void(const QString &)> _onClick;
+};
 
 // Two-tone new-message chime (880 Hz → 1320 Hz, ~150 ms total) — the audio
 // counterpart of the tray notification. Fed in small chunks like the call
@@ -254,8 +402,14 @@ public:
                 ? dt.toString(QStringLiteral("HH:mm"))
                 : dt.toString(QStringLiteral("dd.MM."));
         }
+        // Stylesheet-driven fonts may carry a pixel size (point size invalid
+        // — scaling it would log warnings); fall back to pixel scaling.
         QFont timeFont = option.font;
-        timeFont.setPointSizeF(option.font.pointSizeF() * 0.8);
+        if (timeFont.pointSizeF() > 0) {
+            timeFont.setPointSizeF(timeFont.pointSizeF() * 0.8);
+        } else {
+            timeFont.setPixelSize(qMax(9, timeFont.pixelSize() * 8 / 10));
+        }
         const auto timeFm = QFontMetrics(timeFont);
         const auto timeX = rect.right() - 10 - (timeStr.isEmpty() ? 0 : timeFm.horizontalAdvance(timeStr));
 
@@ -285,7 +439,11 @@ public:
 
         // Last message
         QFont msgFont = option.font;
-        msgFont.setPointSizeF(option.font.pointSizeF() * 0.9);
+        if (msgFont.pointSizeF() > 0) {
+            msgFont.setPointSizeF(msgFont.pointSizeF() * 0.9);
+        } else {
+            msgFont.setPixelSize(qMax(10, msgFont.pixelSize() * 9 / 10));
+        }
         const auto msgFm = QFontMetrics(msgFont);
         painter->setFont(msgFont);
         painter->setPen(theme->color(SouveraTheme::Color::TextSecondary));
@@ -402,6 +560,40 @@ TalkPanel::TalkPanel(QWidget *parent)
             _ocsApi->fetchConversations();
         }
     });
+    connect(_ocsApi, &TalkOcsApi::markReadFailed, this, [this](const QString &token) {
+        // The server rejected the read cursor — drop the per-room throttle
+        // entry so the next poll cycle retries it instead of the room never
+        // reaching a cleared unread state.
+        qCInfo(lcTalkPanel) << "Read marker rejected, will retry:" << token;
+        _lastMarkReadByToken.remove(token);
+    });
+    const auto restorePaperclip = [this]() {
+        _uploadBusy = false;
+        _attachBtn->setEnabled(true);
+        _attachBtn->setText(QStringLiteral("\U0001F4CE"));
+        _attachBtn->setToolTip(QStringLiteral("Datei senden"));
+    };
+    connect(_ocsApi, &TalkOcsApi::fileSharedToRoom, this,
+            [this, restorePaperclip](const QString &token) {
+        if (token == _currentToken) {
+            // Show the new attachment card without waiting for the next poll.
+            _ocsApi->fetchMessages(token);
+        }
+        restorePaperclip();
+        processNextUpload();
+    });
+    connect(_ocsApi, &TalkOcsApi::fileShareFailed, this,
+            [this, restorePaperclip](const QString &token, const QString &message) {
+        qCWarning(lcTalkPanel) << "Attachment share failed for" << token;
+        restorePaperclip();
+        if (isVisible()) {
+            QMessageBox::warning(this,
+                QStringLiteral("Datei senden fehlgeschlagen"), message);
+        }
+        processNextUpload();
+    });
+    connect(SouveraTheme::instance(), &SouveraTheme::themeChanged,
+            this, [this]() { updateStartPage(); });
     connect(_ocsApi, &TalkOcsApi::messageDeleteFailed, this,
             [this](const QString &token, qint64 messageId) {
         if (token != _currentToken) return;
@@ -441,6 +633,7 @@ void TalkPanel::setAccountState(AccountState *state)
     }
     _accountState = state;
     _ocsApi->setAccountState(state);
+    wirePushNotifications();
     if (_pollTimer) _pollTimer->stop();
     if (_convPollTimer) _convPollTimer->stop();
     if (_longPollBackoffTimer) _longPollBackoffTimer->stop();
@@ -463,6 +656,15 @@ void TalkPanel::setAccountState(AccountState *state)
     _lastUnreadByToken.clear();
     _lastCallStartByToken.clear();
     _convBaselineDone = false;
+    _convPollUrgent = false;
+    if (_convPollTimer) {
+        _convPollTimer->setInterval(ConvPollIntervalMs);
+    }
+    _pendingUploads.clear();
+    _uploadBusy = false;
+    _startPageSignature.clear();
+    updateStartPage();
+    updateStartPageVisibility();
     emit unreadMessagesChanged(0);
     cancelReply();
     _pendingOpenToken.clear();
@@ -555,7 +757,91 @@ void TalkPanel::setupUi()
     _chatHeaderLabel->setTextFormat(Qt::PlainText);
     chatHeaderLayout->addWidget(_chatHeaderLabel);
     chatHeaderLayout->addStretch();
+
+    // Call controls live in the header (web parity): compact icon-style
+    // buttons right of the room name.
+    _callBtn = new QPushButton(chatHeader);
+    _callBtn->setObjectName(QStringLiteral("PanelSecondaryBtn"));
+    _callBtn->setFixedHeight(34);
+    _callBtn->setIconSize(QSize(18, 18));
+    _callBtn->setToolTip(QStringLiteral("Anruf starten"));
+    chatHeaderLayout->addWidget(_callBtn);
+    _callMuteBtn = new QPushButton(chatHeader);
+    _callMuteBtn->setObjectName(QStringLiteral("PanelSecondaryBtn"));
+    _callMuteBtn->setFixedSize(34, 34);
+    _callMuteBtn->setIconSize(QSize(18, 18));
+    _callMuteBtn->setIcon(SouveraTheme::instance()->icon(
+        QStringLiteral("mic-off"), SouveraTheme::Color::TextPrimary));
+    _callMuteBtn->setToolTip(QStringLiteral("Stumm beitreten (Mikrofon aus)"));
+    chatHeaderLayout->addWidget(_callMuteBtn);
     chatLayout->addWidget(chatHeader);
+
+    // Chat start page — shown instead of the history while no room is open.
+    _startPage = new QWidget(chatWidget);
+    auto *startLayout = new QVBoxLayout(_startPage);
+    startLayout->setContentsMargins(24, 16, 24, 16);
+    startLayout->setSpacing(6);
+    startLayout->addStretch(2);
+
+    auto *brandIcon = new QLabel(_startPage);
+    brandIcon->setPixmap(SouveraTheme::instance()->pixmap(
+        QStringLiteral("chat"), SouveraTheme::Color::Accent, 96));
+    brandIcon->setAlignment(Qt::AlignCenter);
+    startLayout->addWidget(brandIcon, 0, Qt::AlignHCenter);
+
+    auto *welcomeLabel = new QLabel(QStringLiteral("Willkommen bei Link"), _startPage);
+    welcomeLabel->setObjectName(QStringLiteral("PanelTitle"));
+    welcomeLabel->setAlignment(Qt::AlignCenter);
+    // Stylesheet-driven fonts may carry a pixel size (invalid point size) —
+    // scale only when a point size exists, otherwise bump via pixel size.
+    auto welcomeFont = welcomeLabel->font();
+    if (welcomeFont.pointSizeF() > 0) {
+        welcomeFont.setPointSizeF(welcomeFont.pointSizeF() * 1.6);
+    } else {
+        welcomeFont.setPixelSize(qMax(22, welcomeFont.pixelSize() * 2));
+    }
+    welcomeFont.setBold(true);
+    welcomeLabel->setFont(welcomeFont);
+    startLayout->addWidget(welcomeLabel);
+
+    const auto hintTexts = {
+        QStringLiteral("W\u00E4hle links ein Gespr\u00E4ch aus"),
+        QStringLiteral("Neue Nachrichten erscheinen sofort"),
+        QStringLiteral("Tippe #Label oder @Name im Chat"),
+    };
+    for (const auto &hint : hintTexts) {
+        auto *hintLabel = new QLabel(hint, _startPage);
+        hintLabel->setAlignment(Qt::AlignCenter);
+        hintLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 12px;")
+            .arg(SouveraTheme::instance()->color(SouveraTheme::Color::TextMuted).name()));
+        startLayout->addWidget(hintLabel);
+    }
+
+    startLayout->addStretch(3);
+
+    auto *recentTitle = new QLabel(QStringLiteral("Zuletzt aktiv"), _startPage);
+    recentTitle->setAlignment(Qt::AlignCenter);
+    auto recentTitleFont = recentTitle->font();
+    if (recentTitleFont.pointSizeF() > 0) {
+        recentTitleFont.setPointSizeF(recentTitleFont.pointSizeF() * 0.95);
+    }
+    recentTitleFont.setBold(true);
+    recentTitle->setFont(recentTitleFont);
+    recentTitle->setStyleSheet(QStringLiteral("color: %1;")
+        .arg(SouveraTheme::instance()->color(SouveraTheme::Color::TextSecondary).name()));
+    startLayout->addWidget(recentTitle);
+
+    // Card that hosts the recent-conversation rows; updateStartPage() fills it.
+    _startRecentHost = new QWidget(_startPage);
+    _startRecentHost->setFixedWidth(420);
+    auto *recentHostLayout = new QVBoxLayout(_startRecentHost);
+    recentHostLayout->setContentsMargins(0, 0, 0, 0);
+    recentHostLayout->setSpacing(0);
+    startLayout->addWidget(_startRecentHost, 0, Qt::AlignHCenter);
+    startLayout->addStretch(4);
+
+    _startPage->setVisible(false);
+    chatLayout->addWidget(_startPage, 1);
 
     _chatScroll = new QScrollArea(chatWidget);
     _chatScroll->setObjectName(QStringLiteral("TalkChatArea"));
@@ -567,11 +853,6 @@ void TalkPanel::setupUi()
     containerLayout->setContentsMargins(8, 8, 8, 8);
     containerLayout->setSpacing(4);
     containerLayout->addStretch();
-
-    auto *placeholder = new QLabel(QStringLiteral("W\u00E4hle links einen Chat aus"), _chatContainer);
-    placeholder->setObjectName(QStringLiteral("PanelPlaceholder"));
-    placeholder->setAlignment(Qt::AlignCenter);
-    containerLayout->addWidget(placeholder);
 
     _chatScroll->setWidget(_chatContainer);
     chatLayout->addWidget(_chatScroll, 1);
@@ -603,8 +884,25 @@ void TalkPanel::setupUi()
 
     auto *inputBar = new QWidget(chatWidget);
     inputBar->setObjectName(QStringLiteral("PanelToolbar"));
+    _inputBar = inputBar;
     auto *inputLayout = new QHBoxLayout(inputBar);
     inputLayout->setContentsMargins(12, 8, 12, 8);
+
+    // Paperclip — pick files and share them into the open room. Drag&drop
+    // onto the chat area goes through the same queue.
+    _attachBtn = new QPushButton(QStringLiteral("\U0001F4CE"), inputBar);
+    _attachBtn->setObjectName(QStringLiteral("PanelSecondaryBtn"));
+    _attachBtn->setFixedSize(44, 44);
+    _attachBtn->setToolTip(QStringLiteral("Datei senden"));
+    inputLayout->addWidget(_attachBtn);
+    connect(_attachBtn, &QPushButton::clicked, this, [this]() {
+        if (_currentToken.isEmpty()) return;
+        const auto files = QFileDialog::getOpenFileNames(this,
+            QStringLiteral("Datei zum Senden ausw\u00E4hlen"), QString());
+        if (!files.isEmpty()) {
+            startFileUpload(files);
+        }
+    });
 
     _messageInput = new QTextEdit(inputBar);
     _messageInput->setObjectName(QStringLiteral("TalkMessageInput"));
@@ -638,29 +936,9 @@ void TalkPanel::setupUi()
         _emojiPicker->show();
     });
 
-    auto *buttonColumn = new QVBoxLayout;
-    buttonColumn->setContentsMargins(0, 0, 0, 0);
-    buttonColumn->setSpacing(4);
     _sendBtn = new QPushButton(QStringLiteral("Senden"), inputBar);
     _sendBtn->setObjectName(QStringLiteral("PanelPrimaryBtn"));
-    buttonColumn->addWidget(_sendBtn);
-    _callBtn = new QPushButton(QStringLiteral("\U0001F4DE Anrufen"), inputBar);
-    _callBtn->setObjectName(QStringLiteral("PanelSecondaryBtn"));
-    _callBtn->setFixedHeight(44);
-    _callMuteBtn = new QPushButton(inputBar);
-    _callMuteBtn->setObjectName(QStringLiteral("PanelSecondaryBtn"));
-    _callMuteBtn->setFixedSize(44, 44);
-    _callMuteBtn->setIcon(SouveraTheme::instance()->icon(
-        QStringLiteral("mic-off"), SouveraTheme::Color::TextPrimary));
-    _callMuteBtn->setIconSize(QSize(20, 20));
-    _callMuteBtn->setToolTip(QStringLiteral("Stumm beitreten (Mikrofon aus)"));
-    auto *callRow = new QHBoxLayout;
-    callRow->setContentsMargins(0, 0, 0, 0);
-    callRow->setSpacing(4);
-    callRow->addWidget(_callBtn, 1);
-    callRow->addWidget(_callMuteBtn);
-    buttonColumn->addLayout(callRow);
-    inputLayout->addLayout(buttonColumn);
+    inputLayout->addWidget(_sendBtn);
 
     chatLayout->addWidget(inputBar);
 
@@ -678,6 +956,9 @@ void TalkPanel::setupUi()
     _apiStatusLabel->setTextFormat(Qt::PlainText);
     layout->addWidget(_apiStatusLabel);
 
+    // Files dropped onto the chat area share into the open room.
+    setAcceptDrops(true);
+
     connect(_conversationList, &QListView::clicked, this, [this]() { onConversationSelected(); });
 
     // Enter = send, Shift+Enter = newline
@@ -686,22 +967,80 @@ void TalkPanel::setupUi()
     connect(_sendBtn, &QPushButton::clicked, this, &TalkPanel::sendMessage);
     connect(_callBtn, &QPushButton::clicked, this, [this]() { startCall(false); });
     connect(_callMuteBtn, &QPushButton::clicked, this, [this]() { startCall(true); });
+
+    updateCallButtonText();
+    updateStartPageVisibility();
+    updateStartPage();
 }
 
 bool TalkPanel::eventFilter(QObject *watched, QEvent *event)
 {
-    if (watched == _messageInput && event->type() == QEvent::KeyPress) {
-        auto *keyEvent = static_cast<QKeyEvent *>(event);
-        if (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter) {
-            // Enter and Ctrl+Return send; Shift+Enter inserts a newline.
-            if (keyEvent->modifiers() & Qt::ShiftModifier) {
-                return QWidget::eventFilter(watched, event);
+    if (watched == _messageInput) {
+        // Files dropped onto the composer share into the open room instead
+        // of the input inserting their URLs as text.
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
+            auto *dragEvent = static_cast<QDragMoveEvent *>(event);
+            if (dragEvent->mimeData()->hasUrls() && !_currentToken.isEmpty()) {
+                dragEvent->acceptProposedAction();
+                return true;
             }
-            sendMessage();
-            return true;
+        } else if (event->type() == QEvent::Drop) {
+            auto *dropEvent = static_cast<QDropEvent *>(event);
+            if (dropEvent->mimeData()->hasUrls() && !_currentToken.isEmpty()) {
+                dropEvent->acceptProposedAction();
+                QStringList localPaths;
+                const auto urls = dropEvent->mimeData()->urls();
+                for (const auto &url : urls) {
+                    if (url.isLocalFile()) {
+                        localPaths << url.toLocalFile();
+                    }
+                }
+                if (!localPaths.isEmpty()) {
+                    startFileUpload(localPaths);
+                }
+                return true;
+            }
+        }
+        auto *keyEvent = static_cast<QKeyEvent *>(event);
+        if (event->type() == QEvent::KeyPress) {
+            if (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter) {
+                // Enter and Ctrl+Return send; Shift+Enter inserts a newline.
+                if (keyEvent->modifiers() & Qt::ShiftModifier) {
+                    return QWidget::eventFilter(watched, event);
+                }
+                sendMessage();
+                return true;
+            }
         }
     }
     return QWidget::eventFilter(watched, event);
+}
+
+void TalkPanel::dragEnterEvent(QDragEnterEvent *event)
+{
+    // Whole-panel drop target: the chat area and its children have no own
+    // drop handling, so file drags bubble up to here.
+    if (_currentToken.isEmpty() || !event->mimeData()->hasUrls()) return;
+    for (const auto &url : event->mimeData()->urls()) {
+        if (url.isLocalFile()) {
+            event->acceptProposedAction();
+            return;
+        }
+    }
+}
+
+void TalkPanel::dropEvent(QDropEvent *event)
+{
+    if (_currentToken.isEmpty() || !event->mimeData()->hasUrls()) return;
+    QStringList localPaths;
+    for (const auto &url : event->mimeData()->urls()) {
+        if (url.isLocalFile()) {
+            localPaths << url.toLocalFile();
+        }
+    }
+    if (localPaths.isEmpty()) return;
+    event->acceptProposedAction();
+    startFileUpload(localPaths);
 }
 
 void TalkPanel::setApiStatus(const QString &message, bool isError)
@@ -743,6 +1082,13 @@ void TalkPanel::onConversationSelected()
     cancelReply();
     _chatHeaderLabel->setText(displayName);
     updateCallButtonText();
+    updateStartPageVisibility();
+
+    // Optimistic read state: the user opened the room, so its chip and the
+    // badge clear at once — before the server confirms the read cursor.
+    _conversationModel->setUnreadCount(token, 0);
+    emit unreadMessagesChanged(_conversationModel->totalUnread());
+    updateStartPage();
 
     // Room switch restarts the long-poll chain: drop any backoff, and let an
     // in-flight long-poll for the previous room finish on its own — its
@@ -878,6 +1224,15 @@ void TalkPanel::stopBackgroundWork()
     _lastUnreadByToken.clear();
     _lastCallStartByToken.clear();
     _convBaselineDone = false;
+    _convPollUrgent = false;
+    if (_convPollTimer) {
+        _convPollTimer->setInterval(ConvPollIntervalMs);
+    }
+    _pendingUploads.clear();
+    _uploadBusy = false;
+    _startPageSignature.clear();
+    updateStartPage();
+    updateStartPageVisibility();
     _callWindowToken.clear();
     emit unreadMessagesChanged(0);
     _conversationModel->clear();
@@ -893,6 +1248,7 @@ void TalkPanel::joinCallForRoom(const QString &roomToken, bool muted)
         muted = true;
     }
     _currentToken = roomToken;
+    updateStartPageVisibility();
     startCall(muted);
 }
 
@@ -901,8 +1257,137 @@ void TalkPanel::updateCallButtonText()
     if (!_callBtn) return;
     const auto running = !_currentToken.isEmpty()
         && _conversationModel->hasCall(_currentToken);
-    _callBtn->setText(running ? QStringLiteral("\U0001F4DE Beitreten")
-                              : QStringLiteral("\U0001F4DE Anrufen"));
+    _callBtn->setText(running ? QStringLiteral("Beitreten") : QStringLiteral("Anrufen"));
+    _callBtn->setIcon(SouveraTheme::instance()->icon(
+        running ? QStringLiteral("phone-incoming") : QStringLiteral("phone-outgoing"),
+        SouveraTheme::Color::TextPrimary));
+    _callBtn->setToolTip(running
+        ? QStringLiteral("Laufendem Anruf beitreten")
+        : QStringLiteral("Anruf starten"));
+}
+
+void TalkPanel::updateStartPageVisibility()
+{
+    const auto empty = _currentToken.isEmpty();
+    if (_startPage) _startPage->setVisible(empty);
+    if (_chatScroll) _chatScroll->setVisible(!empty);
+    // The composer belongs to an open room — hidden entirely on the start
+    // page (WhatsApp-web parity).
+    if (_inputBar) _inputBar->setVisible(!empty);
+    if (empty && _replyBar) _replyBar->setVisible(false);
+    if (_attachBtn) _attachBtn->setEnabled(!empty);
+    if (_sendBtn) _sendBtn->setEnabled(!empty);
+    if (_messageInput) _messageInput->setEnabled(!empty);
+    if (_callBtn) _callBtn->setVisible(!empty);
+    if (_callMuteBtn) _callMuteBtn->setVisible(!empty);
+    if (empty && _chatHeaderLabel) {
+        _chatHeaderLabel->setText(QStringLiteral("Link"));
+    }
+}
+
+void TalkPanel::updateStartPage()
+{
+    if (!_startRecentHost) return;
+    auto *layout = qobject_cast<QVBoxLayout *>(_startRecentHost->layout());
+    if (!layout) return;
+
+    // Rebuild only when the recent rows' data actually changed — the
+    // conversation poll fires regularly while the page is visible.
+    const auto *model = _conversationModel;
+    QStringList signatureParts;
+    const auto rows = qMin(StartPageRecentCount, model->rowCount());
+    for (int i = 0; i < rows; ++i) {
+        const auto idx = model->index(i, 0);
+        signatureParts << idx.data(TalkConversationModel::TokenRole).toString()
+                       << QString::number(idx.data(TalkConversationModel::UnreadCountRole).toInt(0))
+                       << QString::number(idx.data(TalkConversationModel::LastTimestampRole).toLongLong());
+    }
+    const auto signature = signatureParts.join(QLatin1Char('|'));
+    if (signature == _startPageSignature) return;
+    _startPageSignature = signature;
+
+    while (layout->count() > 0) {
+        auto *item = layout->takeAt(0);
+        if (auto *child = item->widget()) {
+            child->deleteLater();
+        }
+        delete item;
+    }
+    for (int i = 0; i < rows; ++i) {
+        const auto idx = model->index(i, 0);
+        const auto token = idx.data(TalkConversationModel::TokenRole).toString();
+        if (token.isEmpty()) continue;
+        const auto name = idx.data(TalkConversationModel::DisplayNameRole).toString();
+        const auto initial = idx.data(TalkConversationModel::AvatarInitialRole).toString();
+        const auto ts = idx.data(TalkConversationModel::LastTimestampRole).toLongLong();
+        const auto unread = idx.data(TalkConversationModel::UnreadCountRole).toInt(0);
+        layout->addWidget(new RecentConversationRow(token, name, initial,
+            relativeTimeLabel(ts), unread,
+            [this](const QString &rowToken) { selectRoomInList(rowToken); },
+            _startRecentHost));
+    }
+    _startRecentHost->setVisible(rows > 0);
+}
+
+void TalkPanel::startFileUpload(const QStringList &localPaths)
+{
+    if (_currentToken.isEmpty() || localPaths.isEmpty()) return;
+    qCInfo(lcTalkPanel) << "Queued" << localPaths.size() << "file(s) for sharing into" << _currentToken;
+    _pendingUploads.append(localPaths);
+    processNextUpload();
+}
+
+void TalkPanel::processNextUpload()
+{
+    if (_uploadBusy || _pendingUploads.isEmpty()) return;
+    if (_currentToken.isEmpty()) {
+        _pendingUploads.clear();
+        return;
+    }
+    _uploadBusy = true;
+    const auto path = _pendingUploads.takeFirst();
+    _attachBtn->setEnabled(false);
+    _attachBtn->setText(QStringLiteral("\u23F3"));
+    _attachBtn->setToolTip(QStringLiteral("Datei wird hochgeladen\u2026"));
+    _ocsApi->uploadAndShareFile(_currentToken, path);
+}
+
+void TalkPanel::updateConvPollInterval(bool urgent)
+{
+    if (!_convPollTimer) return;
+    if (urgent == _convPollUrgent) return;
+    _convPollUrgent = urgent;
+    _convPollTimer->setInterval(urgent ? ConvPollUrgentIntervalMs : ConvPollIntervalMs);
+    qCInfo(lcTalkPanel) << "Conversation poll interval now"
+                        << (_convPollTimer->interval() / 1000) << "s";
+}
+
+void TalkPanel::wirePushNotifications()
+{
+    if (_pushConn) QObject::disconnect(_pushConn);
+    if (_pushReadyConn) QObject::disconnect(_pushReadyConn);
+    if (!_accountState || !_accountState->account()) return;
+    const auto acc = _accountState->account();
+    const auto hookPush = [this](PushNotifications *push) {
+        if (!push) return;
+        // notify_push delivers a notification push the moment the server
+        // creates one (messages, mentions, calls) — refetching the
+        // conversations at once beats any poll interval for call and badge
+        // visibility.
+        _pushConn = connect(push, &PushNotifications::notificationsChanged, this,
+            [this]() {
+                qCInfo(lcTalkPanel) << "Push notification received — instant conversation refetch";
+                pollConversations();
+            });
+    };
+    hookPush(acc->pushNotifications());
+    // The push websocket may not be set up yet — hook it when it becomes ready.
+    _pushReadyConn = connect(acc.data(), &Account::pushNotificationsReady, this,
+        [this, hookPush]() {
+            if (_accountState && _accountState->account()) {
+                hookPush(_accountState->account()->pushNotifications());
+            }
+        });
 }
 
 void TalkPanel::sendMessage()
@@ -1089,6 +1574,7 @@ void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
 
     const auto baseline = !_convBaselineDone;
     bool chimeDue = false;
+    bool urgent = false;
     qint64 totalUnread = 0;
 
     for (const auto &convVal : conversations) {
@@ -1097,7 +1583,13 @@ void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
         if (token.isEmpty()) continue;
 
         const auto unread = conv.value(QStringLiteral("unreadMessages")).toInt(0);
+        const auto hasCall = conv.value(QStringLiteral("hasCall")).toBool(false);
         totalUnread += unread;
+        if (unread > 0 || hasCall) {
+            // Any room with an open call or unread messages accelerates the
+            // conversation poll (fast call visibility, fast badge catch-up).
+            urgent = true;
+        }
 
         // --- OS notification on unread growth -------------------------------
         if (unread > _lastUnreadByToken.value(token, 0)) {
@@ -1134,7 +1626,6 @@ void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
         // Group rooms are covered by the server-controlled NC notification
         // path (NotificationService), so they never ring here.
         const auto type = conv.value(QStringLiteral("type")).toInt(1);
-        const auto hasCall = conv.value(QStringLiteral("hasCall")).toBool(false);
         const auto callStart = static_cast<qint64>(conv.value(QStringLiteral("callStartTime")).toDouble());
         if (type == 1 && hasCall && callStart > 0
             && _lastCallStartByToken.value(token) != callStart) {
@@ -1156,6 +1647,9 @@ void TalkPanel::onConversationsReceived(const QJsonArray &conversations)
     if (chimeDue) {
         playNewMessagePing(this);
     }
+
+    updateConvPollInterval(urgent);
+    updateStartPage();
 
     if (baseline) {
         _convBaselineDone = true;
@@ -1212,6 +1706,12 @@ void TalkPanel::onMessagesReceived(const QJsonArray &messages, const QString &to
         // server-side deletions disappear again. The size guard keeps short
         // plain pages (the 5s backoff-poll refresh) merging instead of
         // shrinking the view.
+        // The rendered set is ALWAYS kept ascending (oldest→newest), no
+        // matter which path produced it: markRoomReadIfVisible() reads the
+        // newest id from the array's end and rebuildChatArea() renders
+        // forward — a newest-first server page must be reversed here or the
+        // read cursor would advance to the OLDEST message of the window
+        // (unread never fully clears in rooms with ≥ 50 messages).
         if (!isLongPollDelta && messages.size() >= PlainPageLimit) {
             QJsonArray filtered;
             for (const auto &msgVal : messages) {
@@ -1219,7 +1719,12 @@ void TalkPanel::onMessagesReceived(const QJsonArray &messages, const QString &to
                     filtered.append(msgVal);
                 }
             }
-            _renderedMessages = filtered;
+            // The server delivers newest-first — reverse into ascending.
+            QJsonArray ascending;
+            for (int i = filtered.size() - 1; i >= 0; --i) {
+                ascending.append(filtered.at(i));
+            }
+            _renderedMessages = ascending;
         } else {
             QHash<qint64, QJsonObject> byId;
             byId.reserve(_renderedMessages.size() + messages.size());
@@ -1291,6 +1796,8 @@ void TalkPanel::markRoomReadIfVisible()
 {
     if (_currentToken.isEmpty() || !isVisible() || _renderedMessages.isEmpty()) return;
     // The rendered batch is ascending; its last message is the newest.
+    // (onMessagesReceived normalizes every path to ascending — posting the
+    // cursor of any other element would strand the unread badge.)
     const auto newestId = messageIdOf(_renderedMessages.last().toObject());
     if (newestId <= _lastMarkReadByToken.value(_currentToken, 0)) return;
     qCInfo(lcTalkPanel) << "Marking room read up to message" << newestId;
@@ -1312,15 +1819,14 @@ void TalkPanel::rebuildChatArea(const QJsonArray &messages)
     layout->addStretch();
 
     // Unread divider (web parity): rendered just above the first message
-    // newer than the room's lastReadMessage cursor. The messages arrive
-    // newest-first, so the oldest unread one is the last match scanning
-    // from the end.
+    // newer than the room's lastReadMessage cursor. The rendered batch is
+    // ascending, so the first match scanning forward is the first unread.
     const auto lastReadId = _conversationModel->lastReadMessage(_currentToken);
-    int oldestUnreadIndex = -1;
+    int firstUnreadIndex = -1;
     if (lastReadId > 0) {
-        for (int i = messages.size() - 1; i >= 0; --i) {
+        for (int i = 0; i < messages.size(); ++i) {
             if (messageIdOf(messages.at(i).toObject()) > lastReadId) {
-                oldestUnreadIndex = i;
+                firstUnreadIndex = i;
                 break;
             }
         }
@@ -1334,36 +1840,53 @@ void TalkPanel::rebuildChatArea(const QJsonArray &messages)
         parentsById.insert(messageIdOf(obj), obj);
     }
 
-    // The Talk API returns messages newest-first; render oldest→newest so the
-    // latest message is always at the BOTTOM (WhatsApp-style).
+    // The rendered batch is ascending (oldest→newest): iterate forward so
+    // the latest message stays at the BOTTOM (WhatsApp-style).
     QDate lastDate;
-    for (int i = messages.size() - 1; i >= 0; --i) {
+    QString prevActorId;
+    bool prevWasComment = false;
+    for (int i = 0; i < messages.size(); ++i) {
         const auto msgVal = messages.at(i);
         const auto msgObj = msgVal.toObject();
         const auto actorId = msgObj.value(QStringLiteral("actorId")).toString();
-        const auto isOwn = (actorId == _currentUserId);
+        const auto isComment = msgObj.value(QStringLiteral("messageType")).toString()
+            == QLatin1String("comment");
         const auto timestamp = static_cast<qint64>(msgObj.value(QStringLiteral("timestamp")).toDouble());
         const auto msgDate = timestamp > 0 ? QDateTime::fromSecsSinceEpoch(timestamp).date() : QDate();
 
-        // Date separator
+        // Date separator ("Heute", "Gestern", "12. Mai")
         if (msgDate.isValid() && msgDate != lastDate) {
             lastDate = msgDate;
-            auto *dateLabel = new QLabel(msgDate.toString(QStringLiteral("dddd, dd. MMMM yyyy")), _chatContainer);
-            dateLabel->setObjectName(QStringLiteral("PanelPlaceholder"));
-            dateLabel->setAlignment(Qt::AlignCenter);
-            layout->addWidget(dateLabel);
+            layout->addWidget(makeChatDivider(dateSeparatorLabel(msgDate), _chatContainer));
+            // A day break always starts a new visual group.
+            prevActorId.clear();
         }
 
         // "── Neue Nachrichten ──" above the first unread message
-        if (i == oldestUnreadIndex) {
-            auto *divider = new QLabel(QStringLiteral("\u2500\u2500 Neue Nachrichten \u2500\u2500"), _chatContainer);
-            divider->setObjectName(QStringLiteral("PanelPlaceholder"));
-            divider->setAlignment(Qt::AlignCenter);
-            layout->addWidget(divider);
+        if (i == firstUnreadIndex) {
+            layout->addWidget(makeChatDivider(QStringLiteral("Neue Nachrichten"), _chatContainer));
+            prevActorId.clear();
         }
+
+        if (!isComment) {
+            // System messages render centered, muted and full-width —
+            // WhatsApp-style status lines, not bubbles.
+            layout->addWidget(makeChatDivider(plainSnippetOf(msgObj), _chatContainer));
+            prevActorId.clear();
+            prevWasComment = false;
+            continue;
+        }
+
+        const auto isOwn = (actorId == _currentUserId);
+        // Consecutive same-sender messages group visually: sender name and
+        // avatar render only on the first of the run.
+        const auto grouped = (actorId == prevActorId && prevWasComment);
+        prevActorId = actorId;
+        prevWasComment = true;
 
         auto *msgWidget = new TalkMessageWidget(isOwn, _chatContainer);
         msgWidget->setMessage(msgObj);
+        msgWidget->setGrouped(grouped);
         connect(msgWidget, &TalkMessageWidget::replyRequested,
                 this, &TalkPanel::startReply);
         connect(msgWidget, &TalkMessageWidget::deleteRequested,

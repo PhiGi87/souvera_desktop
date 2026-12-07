@@ -184,10 +184,118 @@ TalkMediaEngine::~TalkMediaEngine()
     stop();
 }
 
+// ---------------------------------------------------------------------------
+// Pre-flight checks (also used by the settings media diagnostics)
+// ---------------------------------------------------------------------------
+
+QStringList TalkMediaEngine::requiredPlugins()
+{
+    // Must stay in sync with the $neededPlugins whitelist in
+    // .github/workflows/windows-installer.yml: the installer ships exactly
+    // these 20 plugin DLLs into gstreamer-plugins\, and the startup
+    // cleanup in main.cpp deletes every other *.dll found there (obsolete
+    // plugins from broken old installers drag in the pango/cairo text
+    // stack that crashes the app at start-up).
+    return {
+        QStringLiteral("gstapp.dll"),
+        QStringLiteral("gstaudioconvert.dll"),
+        QStringLiteral("gstaudioresample.dll"),
+        QStringLiteral("gstautodetect.dll"),
+        QStringLiteral("gstcoreelements.dll"),
+        QStringLiteral("gstdtls.dll"),
+        QStringLiteral("gstnice.dll"),
+        QStringLiteral("gstopus.dll"),
+        QStringLiteral("gstopusparse.dll"),
+        QStringLiteral("gstrtp.dll"),
+        QStringLiteral("gstrtpmanager.dll"),
+        QStringLiteral("gstrtpmanagerbad.dll"),
+        QStringLiteral("gstsrtp.dll"),
+        QStringLiteral("gsttypefindfunctions.dll"),
+        QStringLiteral("gstvideoconvertscale.dll"),
+        QStringLiteral("gstvideoparsersbad.dll"),
+        QStringLiteral("gstvideorate.dll"),
+        QStringLiteral("gstvolume.dll"),
+        QStringLiteral("gstvpx.dll"),
+        QStringLiteral("gstwebrtc.dll"),
+    };
+}
+
+bool TalkMediaEngine::requiredElementsPresent(QString *missing)
+{
+    if (missing) missing->clear();
+
+    // gst_element_factory_find requires an initialized GStreamer; use the
+    // same on-demand gst_init_check pattern as buildPipeline so the check
+    // also works when called before the first call (media diagnostics).
+    if (!gst_is_initialized()) {
+        GError *err = nullptr;
+        if (!gst_init_check(nullptr, nullptr, &err)) {
+            qCCritical(lcTalkMediaEngine) << "gst_init failed during component pre-flight:"
+                                          << (err ? err->message : "unknown error");
+            if (err) g_error_free(err);
+            if (missing) *missing = QStringLiteral("Initialisierung fehlgeschlagen");
+            return false;
+        }
+    }
+
+    // Every element factory buildPipeline() and its pad-added decode
+    // chains create, plus the transport stack (nice/dtls/srtp via their
+    // representative elements). capsfilter ships in coreelements.
+    static const QStringList kRequiredElements = {
+        QStringLiteral("webrtcbin"),
+        QStringLiteral("appsink"),
+        QStringLiteral("valve"),
+        QStringLiteral("queue"),
+        QStringLiteral("capsfilter"),
+        QStringLiteral("audioconvert"),
+        QStringLiteral("audioresample"),
+        QStringLiteral("volume"),
+        QStringLiteral("opusenc"),
+        QStringLiteral("opusdec"),
+        QStringLiteral("rtpopuspay"),
+        QStringLiteral("rtpopusdepay"),
+        QStringLiteral("videoconvert"),
+        QStringLiteral("videoscale"),
+        QStringLiteral("videorate"),
+        QStringLiteral("vp8enc"),
+        QStringLiteral("vp8dec"),
+        QStringLiteral("rtpvp8pay"),
+        QStringLiteral("rtpvp8depay"),
+        QStringLiteral("autoaudiosrc"),
+        QStringLiteral("autoaudiosink"),
+        QStringLiteral("autovideosrc"),
+        QStringLiteral("nicesink"),
+        QStringLiteral("dtlssrtpenc"),
+        QStringLiteral("srtpenc"),
+    };
+
+    QStringList missingElements;
+    for (const auto &name : kRequiredElements) {
+        auto *factory = gst_element_factory_find(name.toUtf8().constData());
+        if (!factory) {
+            missingElements.append(name);
+        } else {
+            gst_object_unref(factory);
+        }
+    }
+    if (missingElements.isEmpty()) return true;
+    if (missing) *missing = missingElements.join(QStringLiteral(", "));
+    return false;
+}
+
 void TalkMediaEngine::start(const QString &roomToken, const QString &roomSessionId)
 {
     _roomToken = roomToken;
     _roomSessionId = roomSessionId;
+    // Pre-flight: fail loudly with the exact missing components instead of
+    // silently building a pipeline whose element factory calls return
+    // null (the former "calls do nothing" failure mode).
+    QString missing;
+    if (!requiredElementsPresent(&missing)) {
+        qCCritical(lcTalkMediaEngine) << "Missing GStreamer components:" << missing;
+        emit errorOccurred(QStringLiteral("GStreamer-Komponente fehlt: ") + missing);
+        return;
+    }
     buildPipeline();
 }
 

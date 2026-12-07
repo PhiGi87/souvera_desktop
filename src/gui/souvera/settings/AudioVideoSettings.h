@@ -58,6 +58,10 @@ private:
     void stopTestTone();
     void startCameraPreview();
     void stopCameraPreview();
+    /** Runs the media system checks (GStreamer initialization, required
+     *  components, device presence) and shows the PASS/FAIL results as
+     *  visible text, so a broken machine is diagnosable without logs. */
+    void runMediaDiagnostics();
     void hideEvent(QHideEvent *event) override;
 
     QMediaDevices *_mediaDevices = nullptr;
@@ -68,6 +72,8 @@ private:
     QPushButton *_micTestButton = nullptr;
     QPushButton *_outputTestButton = nullptr;
     QPushButton *_cameraTestButton = nullptr;
+    QPushButton *_diagnosticsButton = nullptr;
+    QLabel *_diagnosticsResult = nullptr;
     QLabel *_cameraPreview = nullptr;
     QCamera *_camera = nullptr;
     QMediaCaptureSession *_captureSession = nullptr;
