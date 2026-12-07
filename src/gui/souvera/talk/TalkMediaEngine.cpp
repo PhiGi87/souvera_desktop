@@ -292,10 +292,12 @@ void TalkMediaEngine::start(const QString &roomToken, const QString &roomSession
     // null (the former "calls do nothing" failure mode).
     QString missing;
     if (!requiredElementsPresent(&missing)) {
+        emit preflightFinished(false, missing);
         qCCritical(lcTalkMediaEngine) << "Missing GStreamer components:" << missing;
         emit errorOccurred(QStringLiteral("GStreamer-Komponente fehlt: ") + missing);
         return;
     }
+    emit preflightFinished(true, {});
     buildPipeline();
 }
 
@@ -675,6 +677,7 @@ void TalkMediaEngine::onWebrtcPadAddedCb(GstElement *wb, GstPad *newPad, gpointe
                     qCInfo(lcTalkMediaEngine) << "Remote audio routed to system default (fallback)";
                 }
                 qCInfo(lcTalkMediaEngine) << "Remote audio pad linked via opus decode chain";
+                if (self) emit self->audioRouted(routedDevice);
             }
         } else {
             qCWarning(lcTalkMediaEngine) << "Audio decode chain unavailable, dropping remote audio";
@@ -722,6 +725,7 @@ void TalkMediaEngine::onWebrtcPadAddedCb(GstElement *wb, GstPad *newPad, gpointe
                     self->_subscriberChain[wb].append({depay, dec, conv, sink});
                 }
                 qCInfo(lcTalkMediaEngine) << "Remote video pad linked via vp8 decode chain";
+                if (self) emit self->videoInputActive();
             }
         } else {
             qCWarning(lcTalkMediaEngine) << "Video decode chain unavailable, dropping remote video";
@@ -832,6 +836,7 @@ void TalkMediaEngine::requestOffer()
     data.insert(QStringLiteral("roomType"), _roomType);
     data.insert(QStringLiteral("sid"), QJsonValue::Null);
     emit sendSignalingMessage(data);
+    emit offerRequested();
 }
 
 void TalkMediaEngine::onIceCandidateCb(GstElement *wb, guint mlineIndex,
@@ -868,6 +873,17 @@ void TalkMediaEngine::onIceConnectionStateNotifyCb(GObject *object, GParamSpec *
     g_object_get(object, "ice-connection-state", &state, nullptr);
     qCInfo(lcTalkMediaEngine) << "ICE connection state:" << int(state)
                               << iceConnectionStateName(state);
+    // Protocol milestone for the call window: publisher and subscriber
+    // sessions alike, routed through the Qt thread (the receiving side
+    // connects queued, so the UI update is thread-safe).
+    if (self) {
+        const bool publisher = object == G_OBJECT(self->_webrtcbin);
+        const auto stateName = QString::fromLatin1(iceConnectionStateName(state));
+        QPointer<TalkMediaEngine> selfPtr(self);
+        QMetaObject::invokeMethod(self, [selfPtr, stateName, publisher]() {
+            if (selfPtr) emit selfPtr->iceConnectionStateChanged(stateName, publisher);
+        }, Qt::QueuedConnection);
+    }
     // Subscriber sessions get a dead-connection watch (M1). The state is
     // routed to the Qt thread keyed by the session id; the handler ignores
     // ids that are not live subscriber sessions, so a destroyed pipeline
@@ -1020,6 +1036,7 @@ void TalkMediaEngine::onAnswerCreatedCb(GstPromise *promise, gpointer user_data)
     data.insert(QStringLiteral("sid"), QString::fromUtf8(sid ? sid : ""));
     data.insert(QStringLiteral("payload"), payload);
     emit self->sendSignalingMessage(data);
+    emit self->answerSent();
 
     g_free(sdpText);
     // localDesc is owned solely by localCtx: the set-local-description
@@ -1112,6 +1129,7 @@ void TalkMediaEngine::handleSignalingMessage(const QJsonObject &data)
                 g_strdup(_offerSid.toUtf8().constData()), g_free);
             qCInfo(lcTalkMediaEngine) << "Publisher offer, sid present:"
                                       << !_offerSid.isEmpty();
+            emit publisherOfferReceived(_offerSid);
             handleOffer(_webrtcbin, sdp);
         } else if (_subscribers.contains(sid)) {
             // Renegotiation of an existing subscriber session.
@@ -1150,6 +1168,7 @@ void TalkMediaEngine::startSubscriberSession(const QString &sid, const QString &
         g_strdup(sid.toUtf8().constData()), g_free);
     gst_bin_add(GST_BIN(_pipeline), wb);
     _subscribers.insert(sid, wb);
+    emit subscriberSessionStarted(sid);
     // Recv-only: no sources are linked, so the answer carries no senders.
     g_signal_connect(wb, "pad-added",
         G_CALLBACK(&TalkMediaEngine::onWebrtcPadAddedCb), this);

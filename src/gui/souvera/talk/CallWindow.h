@@ -15,6 +15,7 @@
 
 class QLabel;
 class QPushButton;
+class QScrollArea;
 class QTimer;
 class QAudioSink;
 class QIODevice;
@@ -39,6 +40,13 @@ class TalkMediaEngine;
  * joining or leaving. Ended calls show feedback briefly and close
  * themselves. When the call already runs in the room (joining an ongoing
  * call) the ringback is skipped.
+ *
+ * The window is a self-explanatory surface: a collapsible connection
+ * protocol ("Verbindungsprotokoll") lists every join and media step with
+ * timestamps (open while connecting/ringing, collapsed once media runs,
+ * copyable for support tickets), failure rows carry the exact reason, and
+ * the video area shows a placeholder until the first remote frame
+ * arrives so it never looks broken-blank.
  */
 class CallWindow : public QWidget
 {
@@ -70,6 +78,8 @@ private:
     /** Live state of the native media transport, surfaced in the status
      *  line while in-call. */
     enum class MediaState { None, Connecting, Active, Error };
+    /** Severity of a connection protocol row; drives the row color. */
+    enum class ProtocolLevel { Info, Success, Warning, Danger };
 
     void buildUi(const QString &displayName);
     void setState(State state, const QString &error = {});
@@ -79,6 +89,16 @@ private:
     /** Composes the in-call status line: connection word, media state and
      *  participant count. */
     void refreshInCallStatusLine();
+    /** Appends one timestamped plain-text row to the connection protocol
+     *  feed; the oldest rows are dropped beyond the ~100 entry cap. */
+    void addProtocolEntry(const QString &message,
+                          ProtocolLevel level = ProtocolLevel::Info);
+    /** Shows or hides the protocol panel, keeping the footer toggle in
+     *  sync; reopening scrolls to the newest entry. */
+    void setProtocolPanelOpen(bool open);
+    /** Shows the video placeholder while in-call without remote frames
+     *  (initials of the first remote participant) and hides it otherwise. */
+    void updateVideoPlaceholder();
     /** Actor ids of remote participants currently flagged in-call (self
      *  excluded). */
     QSet<QString> remoteInCallActorIds() const;
@@ -134,6 +154,15 @@ private:
     QLabel *_stateLabel = nullptr;
     QLabel *_stateDot = nullptr;
     QWidget *_mediaFallback = nullptr;
+    QLabel *_fallbackText = nullptr; //!< fallback banner text; carries the pre-flight result when known
+    QWidget *_videoPlaceholder = nullptr; //!< in-call video area placeholder until frames arrive
+    QLabel *_videoPlaceholderAvatar = nullptr;
+    QWidget *_protocolPanel = nullptr;
+    QScrollArea *_protocolScroll = nullptr;
+    QWidget *_protocolList = nullptr;
+    QVBoxLayout *_protocolLayout = nullptr;
+    QPushButton *_protocolButton = nullptr;      //!< footer toggle for the protocol panel
+    QPushButton *_protocolCopyButton = nullptr;
     QWidget *_tilesArea = nullptr;
     QVBoxLayout *_tilesLayout = nullptr;
     QPushButton *_micButton = nullptr;
@@ -158,6 +187,9 @@ private:
     bool _suppressRingTone = false; //!< next Ringing transition skips the ring tone
     bool _mediaRestartAttempted = false; //!< one engine restart after a mid-call error
     bool _sawRemoteInCall = false;       //!< at least one remote was in-call with us
+    bool _remoteVideoSeen = false;       //!< first remote video frame has arrived
+    QString _lastMediaError = {};        //!< exact reason of the last media failure (protocol/status)
+    QString _statusOverride = {};        //!< non-empty: replaces the composed in-call status line
     QTimer *_remoteGoneTimer = nullptr;  //!< debounced "every remote left" watch
 };
 

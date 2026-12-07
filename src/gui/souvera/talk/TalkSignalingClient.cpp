@@ -181,6 +181,9 @@ void TalkSignalingClient::onSocketError()
 {
     if (_socket) {
         qCWarning(lcTalkSignaling) << "Signaling socket error:" << _socket->errorString();
+        // Surface the transport failure: the connection protocol should
+        // tell WHY nothing flows, not just that it does not.
+        emit errorOccurred(_socket->errorString());
     }
 }
 
@@ -201,6 +204,7 @@ void TalkSignalingClient::sendMediaMessage(const QJsonObject &data)
 void TalkSignalingClient::scheduleReconnect()
 {
     if (_roomToken.isEmpty()) return;
+    emit reconnectScheduled(_reconnectDelayMs);
     QTimer::singleShot(_reconnectDelayMs, this, [this]() {
         if (_roomToken.isEmpty()) return;
         _reconnectDelayMs = qMin(_reconnectDelayMs * 2, 30000);
@@ -256,6 +260,11 @@ void TalkSignalingClient::onTextMessageReceived(const QString &message)
         qCWarning(lcTalkSignaling) << "Signaling error on message" << type << ":"
                                    << error.value(QStringLiteral("code")).toString()
                                    << error.value(QStringLiteral("message")).toString();
+        // Surface protocol-level rejections (e.g. auth failures): without
+        // this the call would stall invisibly after the hello was refused.
+        emit errorOccurred(QStringLiteral("Signaling-Fehler (%1): %2")
+            .arg(error.value(QStringLiteral("code")).toString(),
+                 error.value(QStringLiteral("message")).toString()));
     } else {
         qCInfo(lcTalkSignaling) << "Signaling message:" << type;
     }

@@ -62,6 +62,10 @@ signals:
     /** A media signaling message (offer/answer/candidate) was received. */
     void mediaMessageReceived(const QJsonObject &data);
     void errorOccurred(const QString &message);
+    /** @brief A reconnect attempt was scheduled after the websocket
+     *         dropped; @p delayMs is the applied backoff delay. The call
+     *         window surfaces this in the connection protocol. */
+    void reconnectScheduled(int delayMs);
 
 private slots:
     void onTextMessageReceived(const QString &message);

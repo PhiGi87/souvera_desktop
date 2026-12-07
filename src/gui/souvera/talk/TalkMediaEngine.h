@@ -94,6 +94,34 @@ signals:
     void errorOccurred(const QString &message);
     void sendSignalingMessage(const QJsonObject &data);
 
+    // Milestone signals feeding the call window's connection protocol
+    // ("Verbindungsprotokoll"). Additive diagnostics only: they mirror
+    // what the log lines already record, the pipeline logic is unchanged.
+
+    /** @brief Result of the element pre-flight in start(): @c false with
+     *         the missing component list in @p missing. */
+    void preflightFinished(bool ok, const QString &missing);
+    /** @brief A requestoffer was sent to the MCU (negotiation needed). */
+    void offerRequested();
+    /** @brief The MCU's publisher offer was accepted for the sendrecv
+     *         session; @p sid is the publisher session id (may be empty). */
+    void publisherOfferReceived(const QString &sid);
+    /** @brief A new recvonly session for a remote participant's stream
+     *         was started; @p sid is the remote session id. */
+    void subscriberSessionStarted(const QString &sid);
+    /** @brief An SDP answer was created and sent via signaling (publisher
+     *         or subscriber session). */
+    void answerSent();
+    /** @brief ICE connection state change routed from the webrtcbin
+     *         notify handler; @p publisher marks the sendrecv session,
+     *         @c false is a remote subscriber session. */
+    void iceConnectionStateChanged(const QString &stateName, bool publisher);
+    /** @brief Remote audio was routed to a playback sink; an empty name
+     *         means the system default (fallback). */
+    void audioRouted(const QString &deviceName);
+    /** @brief A remote video stream was linked into a decode chain. */
+    void videoInputActive();
+
 private:
     void buildPipeline();
     void destroyPipeline();

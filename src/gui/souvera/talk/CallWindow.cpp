@@ -14,14 +14,18 @@
 #include "theme/SouveraTheme.h"
 
 #include <QCloseEvent>
+#include <QClipboard>
 #include <QColor>
 #include <QDesktopServices>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIODevice>
 #include <QLabel>
 #include <QMediaDevices>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QScrollArea>
+#include <QTime>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -135,6 +139,10 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
     setObjectName(QStringLiteral("CallWindow"));
 
     buildUi(displayName);
+    // First protocol rows: the REST join chain (TalkPanel) runs right
+    // after the window is shown — the feed makes it visible.
+    addProtocolEntry(QStringLiteral("Anruf-Fenster ge\u00F6ffnet"));
+    addProtocolEntry(QStringLiteral("REST-Verbindung\u2026"));
 
     // Observe the join chain from TalkPanel (REST join -> signaling -> call).
     if (_api) {
@@ -148,6 +156,8 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
                 _api->leaveCall(_token);
                 return;
             }
+            addProtocolEntry(QStringLiteral("Anruf erstellt (Server)"),
+                             ProtocolLevel::Success);
             // A freshly created call: the far end is ringing. Ring until
             // someone actually picks up (remote inCall flag), not just until
             // the call is created. When joining an already-running call
@@ -276,6 +286,29 @@ CallWindow::CallWindow(TalkOcsApi *api, TalkSignalingClient *signaling,
             updateTileRendering();
             applyInCallState();
         });
+        // Signaling milestones for the connection protocol. The client is
+        // shared per panel, but a call window exists only while its own
+        // room is being joined, so the events describe this call.
+        connect(_signaling, &TalkSignalingClient::connected, this, [this]() {
+            addProtocolEntry(QStringLiteral("Signalisierung verbunden"));
+        });
+        connect(_signaling, &TalkSignalingClient::roomJoined, this,
+                [this](const QString &joinedToken) {
+            if (joinedToken != _token) return;
+            addProtocolEntry(QStringLiteral("Raum beigetreten (Signalisierung)"),
+                             ProtocolLevel::Success);
+        });
+        connect(_signaling, &TalkSignalingClient::errorOccurred, this,
+                [this](const QString &message) {
+            addProtocolEntry(QStringLiteral("Signalisierung: %1").arg(message),
+                             ProtocolLevel::Warning);
+        });
+        connect(_signaling, &TalkSignalingClient::reconnectScheduled, this,
+                [this](int delayMs) {
+            addProtocolEntry(QStringLiteral(
+                "Signalisierung getrennt \u2014 Neuverbindung in %1 s\u2026")
+                .arg(delayMs / 1000), ProtocolLevel::Warning);
+        });
     }
 
     setState(State::Connecting);
@@ -291,6 +324,7 @@ CallWindow::~CallWindow()
 void CallWindow::setRoomSessionId(const QString &sessionId)
 {
     _roomSessionId = sessionId;
+    addProtocolEntry(QStringLiteral("REST-Join best\u00E4tigt (Raumsitzung registriert)"));
 #ifdef HAVE_GSTREAMER
     // The engine may already be waiting in-call for the session id (joining
     // a running call can reach the in-call state before the REST join
@@ -310,6 +344,8 @@ void CallWindow::setMicrophoneInitiallyMuted(bool muted)
 
 void CallWindow::buildUi(const QString &displayName)
 {
+    const auto *theme = SouveraTheme::instance();
+
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
@@ -354,6 +390,35 @@ void CallWindow::buildUi(const QString &displayName)
     _videoLabel->hide();
     layout->addWidget(_videoLabel, 1);
 
+    // -- No-video placeholder: while in-call without remote frames the
+    //    viewport must never look broken-blank; the avatar carries the
+    //    initials of the first remote participant (updated live) --
+    _videoPlaceholder = new QWidget(this);
+    _videoPlaceholder->setObjectName(QStringLiteral("CallVideoPlaceholder"));
+    auto *placeholderLayout = new QVBoxLayout(_videoPlaceholder);
+    placeholderLayout->setAlignment(Qt::AlignCenter);
+    placeholderLayout->setSpacing(12);
+    _videoPlaceholderAvatar = new QLabel(_videoPlaceholder);
+    _videoPlaceholderAvatar->setObjectName(QStringLiteral("CallPlaceholderAvatar"));
+    _videoPlaceholderAvatar->setFixedSize(72, 72);
+    _videoPlaceholderAvatar->setAlignment(Qt::AlignCenter);
+    _videoPlaceholderAvatar->setStyleSheet(QStringLiteral(
+        "QLabel { background: %1; color: %2; border-radius: 36px;"
+        " font-weight: 600; font-size: 26px; }")
+        .arg(theme->color(SouveraTheme::Color::SurfaceHover).name(),
+             theme->color(SouveraTheme::Color::TextPrimary).name()));
+    auto *placeholderCaption = new QLabel(
+        QStringLiteral("Kein Video empfangen\u2026"), _videoPlaceholder);
+    placeholderCaption->setObjectName(QStringLiteral("CallPlaceholderCaption"));
+    placeholderCaption->setAlignment(Qt::AlignCenter);
+    placeholderCaption->setStyleSheet(QStringLiteral(
+        "QLabel { color: %1; font-size: 13px; }")
+        .arg(theme->color(SouveraTheme::Color::TextMuted).name()));
+    placeholderLayout->addWidget(_videoPlaceholderAvatar, 0, Qt::AlignCenter);
+    placeholderLayout->addWidget(placeholderCaption, 0, Qt::AlignCenter);
+    _videoPlaceholder->hide();
+    layout->addWidget(_videoPlaceholder, 1);
+
     // -- No-GStreamer fallback: honest banner + browser hand-off --
     _mediaFallback = new QWidget(this);
     _mediaFallback->setObjectName(QStringLiteral("CallMediaFallback"));
@@ -367,6 +432,10 @@ void CallWindow::buildUi(const QString &displayName)
     fallbackText->setObjectName(QStringLiteral("CallFallbackText"));
     fallbackText->setWordWrap(true);
     fallbackText->setAlignment(Qt::AlignCenter);
+    // Kept as a member: a failed media pre-flight replaces the generic
+    // text with the exact missing components ("Native Medien nicht
+    // verf\u00FCgbar: \u2026").
+    _fallbackText = fallbackText;
     fallbackLayout->addWidget(fallbackText);
     auto *fallbackButton = new QPushButton(QStringLiteral("Im Browser \u00F6ffnen"), _mediaFallback);
     fallbackButton->setObjectName(QStringLiteral("CallFallbackButton"));
@@ -391,6 +460,84 @@ void CallWindow::buildUi(const QString &displayName)
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setWidget(_tilesArea);
     layout->addWidget(scroll, 1);
+
+    // -- Connection protocol feed: timestamped live list of every join and
+    //    media step. Open while connecting/ringing so the progress is
+    //    visible, collapsed once media runs; the footer toggle reopens it
+    //    and the copy button exports the whole feed for support tickets.
+    //    Rows are plain text: participant names must never be parsed as
+    //    rich text. --
+    _protocolPanel = new QWidget(this);
+    _protocolPanel->setObjectName(QStringLiteral("CallProtocolPanel"));
+    _protocolPanel->setAttribute(Qt::WA_StyledBackground, true);
+    _protocolPanel->setStyleSheet(QStringLiteral(
+        "QWidget#CallProtocolPanel { background: %1; border-top: 1px solid %2; }")
+        .arg(theme->color(SouveraTheme::Color::Background).name(),
+             theme->color(SouveraTheme::Color::Border).name()));
+    auto *panelLayout = new QVBoxLayout(_protocolPanel);
+    panelLayout->setContentsMargins(20, 10, 20, 12);
+    panelLayout->setSpacing(6);
+    auto *panelHeaderRow = new QHBoxLayout;
+    auto *panelTitle = new QLabel(QStringLiteral("Verbindungsprotokoll"), _protocolPanel);
+    panelTitle->setStyleSheet(QStringLiteral(
+        "QLabel { color: %1; font-size: 12px; font-weight: 600; }")
+        .arg(theme->color(SouveraTheme::Color::TextPrimary).name()));
+    panelHeaderRow->addWidget(panelTitle);
+    panelHeaderRow->addStretch();
+    _protocolCopyButton = new QPushButton(
+        QStringLiteral("Protokoll kopieren"), _protocolPanel);
+    _protocolCopyButton->setToolTip(QStringLiteral(
+        "Kopiert das Verbindungsprotokoll f\u00FCr Support-Tickets"));
+    _protocolCopyButton->setStyleSheet(QStringLiteral(
+        "QPushButton { background: %1; border: 1px solid %2; border-radius: 12px;"
+        " padding: 3px 10px; color: %3; font-size: 12px; }"
+        "QPushButton:hover { background: %4; border-color: %5; }")
+        .arg(theme->color(SouveraTheme::Color::Surface).name(),
+             theme->color(SouveraTheme::Color::Border).name(),
+             theme->color(SouveraTheme::Color::TextSecondary).name(),
+             theme->color(SouveraTheme::Color::SurfaceHover).name(),
+             theme->color(SouveraTheme::Color::BorderStrong).name()));
+    connect(_protocolCopyButton, &QPushButton::clicked, this, [this]() {
+        QStringList lines;
+        for (int i = 0; i < _protocolLayout->count(); ++i) {
+            if (auto *row = qobject_cast<QLabel *>(_protocolLayout->itemAt(i)->widget())) {
+                lines.append(row->text());
+            }
+        }
+        QGuiApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
+        qCInfo(lcCallWindow) << "Connection protocol copied to clipboard, entries:" << lines.size();
+    });
+    panelHeaderRow->addWidget(_protocolCopyButton);
+    panelLayout->addLayout(panelHeaderRow);
+
+    _protocolList = new QWidget(_protocolPanel);
+    _protocolLayout = new QVBoxLayout(_protocolList);
+    _protocolLayout->setContentsMargins(4, 0, 4, 0);
+    _protocolLayout->setSpacing(2);
+    _protocolLayout->addStretch();
+    _protocolScroll = new QScrollArea(_protocolPanel);
+    _protocolScroll->setObjectName(QStringLiteral("CallProtocolScroll"));
+    _protocolScroll->setWidgetResizable(true);
+    _protocolScroll->setFrameShape(QFrame::NoFrame);
+    _protocolScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    _protocolScroll->setStyleSheet(QStringLiteral(
+        "QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"));
+    _protocolScroll->viewport()->setAutoFillBackground(false);
+    _protocolScroll->setWidget(_protocolList);
+    // Tail-follow: word-wrapped rows relayout late, so a one-shot scroll
+    // after append can lag behind. Follow the new range instead while the
+    // view is near the bottom (manual scroll-up pauses the follow).
+    connect(_protocolScroll->verticalScrollBar(), &QScrollBar::rangeChanged, this,
+            [this](int, int max) {
+        auto *bar = _protocolScroll->verticalScrollBar();
+        if (max - bar->value() <= 60) {
+            bar->setValue(max);
+        }
+    });
+    panelLayout->addWidget(_protocolScroll);
+    // Compact by design: the tiles stay visible while the feed is open.
+    _protocolPanel->setMaximumHeight(190);
+    layout->addWidget(_protocolPanel);
 
     // -- Footer: mic | hang up | media --
     auto *footer = new QWidget(this);
@@ -479,6 +626,27 @@ void CallWindow::buildUi(const QString &displayName)
     });
     footerLayout->addWidget(_mediaButton);
 #endif
+    _protocolButton = new QPushButton(QStringLiteral("Protokoll"), footer);
+    _protocolButton->setObjectName(QStringLiteral("CallProtocolToggle"));
+    _protocolButton->setToolTip(
+        QStringLiteral("Verbindungsprotokoll ein- oder ausklappen"));
+    _protocolButton->setCheckable(true);
+    _protocolButton->setChecked(true);
+    _protocolButton->setCursor(Qt::PointingHandCursor);
+    _protocolButton->setStyleSheet(QStringLiteral(
+        "QPushButton#CallProtocolToggle { background: %1; border: 1px solid %2;"
+        " border-radius: 14px; padding: 5px 14px; color: %3; font-size: 12px; }"
+        "QPushButton#CallProtocolToggle:hover { border-color: %4; }"
+        "QPushButton#CallProtocolToggle:checked { border-color: %5; }")
+        .arg(theme->color(SouveraTheme::Color::Surface).name(),
+             theme->color(SouveraTheme::Color::Border).name(),
+             theme->color(SouveraTheme::Color::TextSecondary).name(),
+             theme->color(SouveraTheme::Color::BorderStrong).name(),
+             theme->color(SouveraTheme::Color::Accent).name()));
+    connect(_protocolButton, &QPushButton::toggled, this, [this](bool open) {
+        setProtocolPanelOpen(open);
+    });
+    footerLayout->addWidget(_protocolButton);
     layout->addWidget(footer);
 
     // -- Timers --
@@ -548,6 +716,7 @@ void CallWindow::setState(State state, const QString &error)
         stopRingTone();
         _elapsed.start();
         _durationTimer->start();
+        _statusOverride.clear();
         _stateDot->setStyleSheet(
             QStringLiteral("background: %1; border-radius: 5px;")
             .arg(theme->color(SouveraTheme::Color::Success).name()));
@@ -560,6 +729,7 @@ void CallWindow::setState(State state, const QString &error)
         _mediaFallback->show();
 #endif
         refreshInCallStatusLine();
+        updateVideoPlaceholder();
         break;
     case State::Ended:
         stopRingTone();
@@ -571,6 +741,11 @@ void CallWindow::setState(State state, const QString &error)
             .arg(theme->color(SouveraTheme::Color::Danger).name()));
         _stateLabel->setText(error.isEmpty()
             ? QStringLiteral("Anruf beendet") : error);
+        // The protocol keeps the full story visible until the window
+        // closes; the end (or its exact error) lands as the last row.
+        addProtocolEntry(error.isEmpty() ? QStringLiteral("Anruf beendet") : error,
+                         error.isEmpty() ? ProtocolLevel::Info : ProtocolLevel::Danger);
+        updateVideoPlaceholder();
         // Brief feedback, then close the window on its own.
         QTimer::singleShot(2500, this, [this]() {
             if (_state == State::Ended) close();
@@ -592,6 +767,10 @@ void CallWindow::applyInCallState()
     _participantCount = remoteCount + 1;
     if (remoteCount > 0 && (_state == State::Connecting || _state == State::Ringing)) {
         qCInfo(lcCallWindow) << "Remote participant picked up, switching to in-call";
+        // Covers both pickups: a fresh call accepted by the remote side and
+        // joining an already-running call (no ringback happened there).
+        addProtocolEntry(QStringLiteral("Teilnehmer im Gespr\u00E4ch \u2014 Anruf wird verbunden"),
+                         ProtocolLevel::Success);
         setState(State::InCall);
     } else if (_state == State::InCall) {
         refreshInCallStatusLine();
@@ -639,16 +818,26 @@ void CallWindow::startRemoteGoneWatch()
 
 void CallWindow::refreshInCallStatusLine()
 {
+    // An exact failure reason replaces the composed line: "Verbunden — …"
+    // would contradict a connection that just failed.
+    if (!_statusOverride.isEmpty()) {
+        _stateLabel->setText(_statusOverride);
+        return;
+    }
     QString mediaPart;
     switch (_mediaState) {
     case MediaState::Connecting:
-        mediaPart = QStringLiteral("Verbinde Medien\u2026");
+        mediaPart = _lastMediaError.isEmpty()
+            ? QStringLiteral("Verbinde Medien\u2026")
+            : QStringLiteral("Medienfehler: %1 \u2014 Neustart\u2026").arg(_lastMediaError);
         break;
     case MediaState::Active:
         mediaPart = QStringLiteral("Medien aktiv");
         break;
     case MediaState::Error:
-        mediaPart = QStringLiteral("Medien fehlen \u2014 Ger\u00E4t pr\u00FCfen");
+        mediaPart = _lastMediaError.isEmpty()
+            ? QStringLiteral("Medien fehlen \u2014 Ger\u00E4t pr\u00FCfen")
+            : QStringLiteral("Medienfehler: %1").arg(_lastMediaError);
         break;
     case MediaState::None:
         break;
@@ -694,8 +883,18 @@ void CallWindow::notifyInCallFlagChanges(const QSet<QString> &before)
         if (!after.contains(actor)) ++left;
     }
     if (joined > 0) {
+        for (const auto &actor : after) {
+            if (before.contains(actor)) continue;
+            addProtocolEntry(QStringLiteral("Teilnehmer %1 beigetreten")
+                .arg(_names.value(actor, actor)), ProtocolLevel::Success);
+        }
         playParticipantChime(true);
     } else if (left > 0) {
+        for (const auto &actor : before) {
+            if (after.contains(actor)) continue;
+            addProtocolEntry(QStringLiteral("Teilnehmer %1 hat verlassen")
+                .arg(_names.value(actor, actor)), ProtocolLevel::Warning);
+        }
         playParticipantChime(false);
     }
 }
@@ -765,6 +964,96 @@ void CallWindow::stopChime()
     }
 }
 
+void CallWindow::addProtocolEntry(const QString &message, ProtocolLevel level)
+{
+    if (!_protocolLayout) return;
+    auto *row = new QLabel(_protocolList);
+    // Plain text + selectable: participant names and server messages must
+    // never be interpreted as rich text, and rows can be selected manually.
+    row->setTextFormat(Qt::PlainText);
+    row->setWordWrap(true);
+    row->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    row->setText(QStringLiteral("%1  %2").arg(
+        QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), message));
+    const auto *theme = SouveraTheme::instance();
+    QColor color;
+    switch (level) {
+    case ProtocolLevel::Success:
+        color = theme->color(SouveraTheme::Color::Success);
+        break;
+    case ProtocolLevel::Warning:
+        color = theme->color(SouveraTheme::Color::Warning);
+        break;
+    case ProtocolLevel::Danger:
+        color = theme->color(SouveraTheme::Color::Danger);
+        break;
+    case ProtocolLevel::Info:
+        color = theme->color(SouveraTheme::Color::TextSecondary);
+        break;
+    }
+    row->setStyleSheet(QStringLiteral(
+        "QLabel { color: %1; font-size: 12px; background: transparent; }")
+        .arg(color.name()));
+    // Cap the feed: drop the oldest rows beyond the limit so a long call
+    // cannot grow the layout unboundedly (the trailing stretch is not a
+    // widget, hence the -1).
+    constexpr int MaxProtocolRows = 100;
+    while (_protocolLayout->count() - 1 >= MaxProtocolRows) {
+        auto *item = _protocolLayout->takeAt(0);
+        if (auto *widget = item->widget()) widget->deleteLater();
+        delete item;
+    }
+    _protocolLayout->insertWidget(_protocolLayout->count() - 1, row);
+    // Auto-scroll to the newest entry once the layout has recalculated,
+    // but only while the view is near the bottom — manual scroll-up into
+    // the history must not be yanked back by the next append. The
+    // rangeChanged tail-follow covers the late word-wrap relayouts.
+    QTimer::singleShot(0, this, [this]() {
+        if (!_protocolScroll) return;
+        auto *bar = _protocolScroll->verticalScrollBar();
+        if (bar->maximum() - bar->value() <= 60) {
+            bar->setValue(bar->maximum());
+        }
+    });
+}
+
+void CallWindow::setProtocolPanelOpen(bool open)
+{
+    if (_protocolPanel) {
+        _protocolPanel->setVisible(open);
+    }
+    // Keep the footer toggle in sync (external callers like the auto-
+    // collapse after mediaConnected; a click already matches).
+    if (_protocolButton && _protocolButton->isChecked() != open) {
+        _protocolButton->setChecked(open);
+    }
+    if (open) {
+        QTimer::singleShot(0, this, [this]() {
+            if (!_protocolScroll) return;
+            auto *bar = _protocolScroll->verticalScrollBar();
+            bar->setValue(bar->maximum());
+        });
+    }
+}
+
+void CallWindow::updateVideoPlaceholder()
+{
+    if (!_videoPlaceholder) return;
+    if (_state != State::InCall || _remoteVideoSeen) {
+        _videoPlaceholder->hide();
+        return;
+    }
+    // Initials of the first remote in-call participant, like the tiles.
+    QString name;
+    for (const auto &actor : remoteInCallActorIds()) {
+        name = _names.value(actor);
+        if (name.isEmpty()) name = actor;
+        break;
+    }
+    _videoPlaceholderAvatar->setText(name.left(1).toUpper());
+    _videoPlaceholder->show();
+}
+
 #ifdef HAVE_GSTREAMER
 void CallWindow::maybeStartMediaEngine()
 {
@@ -778,16 +1067,27 @@ void CallWindow::maybeStartMediaEngine()
     _mediaEngine = new TalkMediaEngine(_signaling, this);
     connect(_mediaEngine, &TalkMediaEngine::mediaConnected, this, [this]() {
         _mediaState = MediaState::Active;
+        _lastMediaError.clear();
+        _statusOverride.clear();
+        addProtocolEntry(QStringLiteral("Medien verbunden"), ProtocolLevel::Success);
         refreshInCallStatusLine();
+        // Progress complete: collapse the feed (the footer toggle reopens
+        // it any time).
+        setProtocolPanelOpen(false);
     });
     connect(_mediaEngine, &TalkMediaEngine::errorOccurred, this,
             [this](const QString &msg) {
         qCWarning(lcCallWindow) << "Media engine error:" << msg;
+        addProtocolEntry(QStringLiteral("Medienfehler: %1").arg(msg),
+                         ProtocolLevel::Danger);
+        _lastMediaError = msg;
         if (_state != State::InCall || _callLeft) return;
         if (_mediaRestartAttempted) {
             // The restart already failed once: stay in the error state
-            // instead of retry-looping.
+            // instead of retry-looping. The exact reason replaces the
+            // composed status line.
             _mediaState = MediaState::Error;
+            _statusOverride = QStringLiteral("Medienfehler: %1").arg(msg);
             refreshInCallStatusLine();
             return;
         }
@@ -795,10 +1095,12 @@ void CallWindow::maybeStartMediaEngine()
         // re-enumeration): rebuild the pipeline once after a short pause.
         _mediaRestartAttempted = true;
         _mediaState = MediaState::Connecting;
+        _statusOverride = QStringLiteral("Medienfehler: %1 \u2014 Neustart\u2026").arg(msg);
         refreshInCallStatusLine();
         QTimer::singleShot(2000, this, [this]() {
             if (_state != State::InCall || _callLeft || !_mediaEngine) return;
             qCInfo(lcCallWindow) << "Restarting media engine once after error";
+            addProtocolEntry(QStringLiteral("Neustart der Medien-Engine\u2026"));
             _mediaEngine->stop();
             _mediaEngine->start(_token, _roomSessionId);
             // The fresh pipeline starts unmuted/unfiltered: re-apply the
@@ -812,9 +1114,87 @@ void CallWindow::maybeStartMediaEngine()
         });
     });
     connect(_mediaEngine, &TalkMediaEngine::remoteVideoFrame, this, [this](const QImage &frame) {
+        if (!_remoteVideoSeen) {
+            _remoteVideoSeen = true;
+            _videoPlaceholder->hide();
+        }
         _videoLabel->setPixmap(QPixmap::fromImage(frame));
         _videoLabel->show();
     });
+    // Connection protocol milestones from the additive engine signals.
+    // Queued connections keep the feed updates on the UI thread no matter
+    // which GStreamer (streaming/promise) thread emitted the signal.
+    connect(_mediaEngine, &TalkMediaEngine::preflightFinished, this,
+            [this](bool ok, const QString &missing) {
+        if (ok) {
+            addProtocolEntry(QStringLiteral("Pre-Flight: OK"), ProtocolLevel::Success);
+        } else {
+            addProtocolEntry(
+                QStringLiteral("Pre-Flight FEHLGESCHLAGEN: %1").arg(missing),
+                ProtocolLevel::Danger);
+            // The fallback banner names the exact missing components
+            // instead of the generic no-engine text.
+            _fallbackText->setText(QStringLiteral(
+                "Native Medien nicht verf\u00FCgbar: %1").arg(missing));
+            _mediaFallback->show();
+        }
+    }, Qt::QueuedConnection);
+    connect(_mediaEngine, &TalkMediaEngine::offerRequested, this, [this]() {
+        addProtocolEntry(QStringLiteral("Angebot angefordert (requestoffer)"));
+    }, Qt::QueuedConnection);
+    connect(_mediaEngine, &TalkMediaEngine::publisherOfferReceived, this,
+            [this](const QString &sid) {
+        addProtocolEntry(QStringLiteral("Publisher-Angebot erhalten (sid %1)")
+            .arg(sid.isEmpty() ? QStringLiteral("\u2014") : sid.left(8)));
+    }, Qt::QueuedConnection);
+    connect(_mediaEngine, &TalkMediaEngine::answerSent, this, [this]() {
+        addProtocolEntry(QStringLiteral("Antwort gesendet (SDP answer)"),
+                         ProtocolLevel::Success);
+    }, Qt::QueuedConnection);
+    connect(_mediaEngine, &TalkMediaEngine::subscriberSessionStarted, this,
+            [this](const QString &sid) {
+        addProtocolEntry(QStringLiteral("Subscriber-Session f\u00FCr Remote-Teilnehmer (%1)")
+            .arg(sid.left(8)));
+    }, Qt::QueuedConnection);
+    connect(_mediaEngine, &TalkMediaEngine::iceConnectionStateChanged, this,
+            [this](const QString &stateName, bool publisher) {
+        if (publisher && stateName == QStringLiteral("failed")) {
+            // Named failure surface: firewall/NAT problems are the usual
+            // cause and must not hide behind a generic media state.
+            _mediaState = MediaState::Error;
+            _statusOverride = QStringLiteral(
+                "Medienverbindung fehlgeschlagen \u2014 Netzwerk/Firewall pr\u00FCfen");
+            _lastMediaError = QStringLiteral("ICE failed (Verbindung zum Medienpfad)");
+            addProtocolEntry(
+                QStringLiteral("ICE: failed (Medienverbindung fehlgeschlagen)"),
+                ProtocolLevel::Danger);
+            if (_state == State::InCall) refreshInCallStatusLine();
+            return;
+        }
+        const auto level =
+            (stateName == QStringLiteral("connected")
+             || stateName == QStringLiteral("completed"))
+                ? ProtocolLevel::Success
+                : (stateName == QStringLiteral("failed")
+                   || stateName == QStringLiteral("disconnected")
+                   || stateName == QStringLiteral("closed"))
+                    ? ProtocolLevel::Warning
+                    : ProtocolLevel::Info;
+        addProtocolEntry(publisher
+            ? QStringLiteral("ICE: %1").arg(stateName)
+            : QStringLiteral("ICE (Remote-Session): %1").arg(stateName), level);
+    }, Qt::QueuedConnection);
+    connect(_mediaEngine, &TalkMediaEngine::audioRouted, this,
+            [this](const QString &device) {
+        addProtocolEntry(device.isEmpty()
+            ? QStringLiteral("Audio auf System-Standard geroutet")
+            : QStringLiteral("Audio auf Ger\u00E4t '%1' geroutet").arg(device));
+    }, Qt::QueuedConnection);
+    connect(_mediaEngine, &TalkMediaEngine::videoInputActive, this, [this]() {
+        addProtocolEntry(QStringLiteral("Video-Eingang aktiv (Stream verbunden)"),
+                         ProtocolLevel::Success);
+    }, Qt::QueuedConnection);
+    addProtocolEntry(QStringLiteral("Medien-Engine gestartet"));
     _mediaEngine->start(_token, _roomSessionId);
     // Apply the pre-join mute ("Stumm beitreten"): start() builds the
     // pipeline synchronously, so the mute reaches the audio source. The
@@ -896,6 +1276,8 @@ void CallWindow::updateTileRendering()
 
         _tilesLayout->insertWidget(_tilesLayout->count() - 1, tile);
     }
+    // The placeholder avatar mirrors the first remote in-call participant.
+    updateVideoPlaceholder();
 }
 
 void CallWindow::startRingTone()
